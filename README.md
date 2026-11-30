@@ -19,7 +19,7 @@ The estimated mass is 0.712 kg and the supplied BOM estimate totals AED 401. At 
 ## Contents
 
 | Directory | Contents |
-|---|---|
+|——-|——-|
 | [02_CAD_Drawings](02_CAD_Drawings) | Python geometry, original STL parts, corrected dimensioned drawings |
 | [03_Electronics_Control](03_Electronics_Control) | Supplied main firmware, twelve tests, code review, target wiring |
 | [04_Manufacturing](04_Manufacturing) | Three complete print plates, process settings and assembly figures |
