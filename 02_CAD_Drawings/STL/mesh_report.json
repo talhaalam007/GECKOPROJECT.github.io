@@ -1,0 +1,275 @@
+{
+ "01_Frame_x1": {
+  "triangles": 160000,
+  "watertight": true,
+  "bad_edges": 0,
+  "volume_cm3": 66.62,
+  "size_mm": [
+   205.0,
+   74.0,
+   27.4
+  ],
+  "min_mm": [
+   -110.0,
+   -37.0,
+   -0.0
+  ],
+  "file": "01_Frame_x1.stl",
+  "raw_tris": 2432252,
+  "quantity": 1,
+  "seconds": 30.4,
+  "fits_ender3v2": true
+ },
+ "02_Upper_Arm_x4": {
+  "triangles": 90000,
+  "watertight": true,
+  "bad_edges": 0,
+  "volume_cm3": 11.5,
+  "size_mm": [
+   29.0,
+   86.5,
+   49.8
+  ],
+  "min_mm": [
+   -14.5,
+   -72.0,
+   -0.0
+  ],
+  "file": "02_Upper_Arm_x4.stl",
+  "raw_tris": 551156,
+  "quantity": 4,
+  "seconds": 4.2,
+  "fits_ender3v2": true
+ },
+ "03_Forearm_x4": {
+  "triangles": 40000,
+  "watertight": true,
+  "bad_edges": 0,
+  "volume_cm3": 1.77,
+  "size_mm": [
+   46.5,
+   18.0,
+   4.5
+  ],
+  "min_mm": [
+   6.5,
+   49.0,
+   -0.0
+  ],
+  "file": "03_Forearm_x4.stl",
+  "raw_tris": 244236,
+  "quantity": 4,
+  "seconds": 1.0,
+  "fits_ender3v2": true
+ },
+ "04_Foot_Plate_x4": {
+  "triangles": 60000,
+  "watertight": true,
+  "bad_edges": 0,
+  "volume_cm3": 3.3,
+  "size_mm": [
+   41.6,
+   37.56,
+   15.5
+  ],
+  "min_mm": [
+   -15.0,
+   -18.78,
+   -0.0
+  ],
+  "file": "04_Foot_Plate_x4.stl",
+  "raw_tris": 783972,
+  "quantity": 4,
+  "seconds": 7.3,
+  "fits_ender3v2": true
+ },
+ "07_Tail_x1": {
+  "triangles": 50000,
+  "watertight": true,
+  "bad_edges": 0,
+  "volume_cm3": 7.29,
+  "size_mm": [
+   125.29,
+   65.3,
+   9.0
+  ],
+  "min_mm": [
+   -214.8,
+   5.7,
+   -0.0
+  ],
+  "file": "07_Tail_x1.stl",
+  "raw_tris": 508358,
+  "quantity": 1,
+  "seconds": 6.9,
+  "fits_ender3v2": true
+ },
+ "08_HC-SR04_Bracket_x1": {
+  "triangles": 30000,
+  "watertight": true,
+  "bad_edges": 0,
+  "volume_cm3": 3.95,
+  "size_mm": [
+   25.0,
+   41.0,
+   13.5
+  ],
+  "min_mm": [
+   51.4,
+   -20.5,
+   -0.0
+  ],
+  "file": "08_HC-SR04_Bracket_x1.stl",
+  "raw_tris": 316876,
+  "quantity": 1,
+  "seconds": 1.2,
+  "fits_ender3v2": true
+ },
+ "09_Shell_Post_x4": {
+  "triangles": 19042,
+  "watertight": true,
+  "bad_edges": 0,
+  "volume_cm3": 1.61,
+  "size_mm": [
+   8.0,
+   8.0,
+   37.4
+  ],
+  "min_mm": [
+   -4.0,
+   -4.0,
+   -0.0
+  ],
+  "file": "09_Shell_Post_x4.stl",
+  "raw_tris": 238236,
+  "quantity": 4,
+  "seconds": 2.1,
+  "fits_ender3v2": true
+ },
+ "10_Shell_Rear_x1": {
+  "triangles": 120000,
+  "watertight": true,
+  "bad_edges": 0,
+  "volume_cm3": 22.57,
+  "size_mm": [
+   125.0,
+   115.99,
+   30.0
+  ],
+  "min_mm": [
+   -107.99,
+   -58.0,
+   -0.0
+  ],
+  "file": "10_Shell_Rear_x1.stl",
+  "raw_tris": 1008456,
+  "quantity": 1,
+  "seconds": 19.2,
+  "fits_ender3v2": true
+ },
+ "11_Shell_Front_x1": {
+  "triangles": 120000,
+  "watertight": true,
+  "bad_edges": 0,
+  "volume_cm3": 12.47,
+  "size_mm": [
+   88.5,
+   110.18,
+   28.47
+  ],
+  "min_mm": [
+   10.0,
+   -55.09,
+   -0.0
+  ],
+  "file": "11_Shell_Front_x1.stl",
+  "raw_tris": 551100,
+  "quantity": 1,
+  "seconds": 14.1,
+  "fits_ender3v2": true
+ },
+ "12_Shell_Head_x1": {
+  "triangles": 80000,
+  "watertight": true,
+  "bad_edges": 0,
+  "volume_cm3": 2.87,
+  "size_mm": [
+   30.5,
+   52.0,
+   37.0
+  ],
+  "min_mm": [
+   92.5,
+   -26.0,
+   -0.0
+  ],
+  "file": "12_Shell_Head_x1.stl",
+  "raw_tris": 239454,
+  "quantity": 1,
+  "seconds": 10.8,
+  "fits_ender3v2": true
+ },
+ "13_Battery_Tray_x1": {
+  "triangles": 60000,
+  "watertight": true,
+  "bad_edges": 0,
+  "volume_cm3": 15.09,
+  "size_mm": [
+   109.93,
+   67.93,
+   5.5
+  ],
+  "min_mm": [
+   -69.96,
+   -33.96,
+   -0.0
+  ],
+  "file": "13_Battery_Tray_x1.stl",
+  "raw_tris": 770676,
+  "quantity": 1,
+  "seconds": 3.1,
+  "fits_ender3v2": true
+ },
+ "05_Mould_1Cavity_Lamellae_x1": {
+  "triangles": 120000,
+  "watertight": true,
+  "bad_edges": 0,
+  "volume_cm3": 16.31,
+  "size_mm": [
+   56.0,
+   56.0,
+   6.7
+  ],
+  "min_mm": [
+   -21.0,
+   -28.0,
+   -0.0
+  ],
+  "file": "05_Mould_1Cavity_Lamellae_x1.stl",
+  "raw_tris": 3105868,
+  "quantity": 1,
+  "seconds": 17.0,
+  "fits_ender3v2": true
+ },
+ "05b_Mould_1Cavity_Flat_OPTIONAL_x1": {
+  "triangles": 83416,
+  "watertight": true,
+  "bad_edges": 0,
+  "volume_cm3": 16.57,
+  "size_mm": [
+   56.0,
+   56.0,
+   6.7
+  ],
+  "min_mm": [
+   -21.0,
+   -28.0,
+   -0.0
+  ],
+  "file": "05b_Mould_1Cavity_Flat_OPTIONAL_x1.stl",
+  "raw_tris": 2777340,
+  "quantity": 1,
+  "seconds": 18.3,
+  "fits_ender3v2": true
+ }
+}

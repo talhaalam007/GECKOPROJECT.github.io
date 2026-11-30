@@ -1,0 +1,14 @@
+PRINT THESE 3 PLATES (Ender 3 V2, PLA, 205 C nozzle / 60 C bed, 60 mm/s, skirt only - NO brim)
+Each file is a whole bed already laid out. Open it in Cura / Creality Print, do NOT rotate or scale, slice, print.
+
+PLATE_1_frame_arms_tail_bracket.stl          0.28 mm layers, 3 walls, 15% gyroid, no supports      ~5 h
+PLATE_2_mould_feet_forearms_tray_posts.stl   0.2 mm layers, 3 walls, 40% gyroid, no supports       ~4 h
+PLATE_3_gecko_shell.stl                      0.28 mm layers, 3 walls, 10% infill,
+                                             TREE SUPPORTS "touching build plate"                  ~2.5 h
+Total about 11-12 h (your slicer's number is the real one).
+
+The *_layout.png pictures show which part is which.
+If one part on a plate fails, reprint just that part from 02_CAD_Drawings/STL/ (from the repository root).
+Level the bed first - plate 1 and 3 use almost the whole bed.
+
+These are the supplied combined-plate presets. The individual-part PDF gives different layer/infill/speed presets; do not treat both as one verified as-built slicer record. Use per-object overrides or print individually where a finer mould layer is required. Plate 1B is intentionally excluded.

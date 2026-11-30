@@ -1,0 +1,65 @@
+{
+  "mass_kg_estimated": 0.712,
+  "weight_N_calculated": 6.98472,
+  "ramp": [
+    {
+      "angle_deg": 0,
+      "normal_N": 6.98472,
+      "downslope_N": 0.0,
+      "mu_min": 0.0,
+      "mu_with_30pct_allowance": 0.0
+    },
+    {
+      "angle_deg": 15,
+      "normal_N": 6.746721437397781,
+      "downslope_N": 1.8077785607084786,
+      "mu_min": 0.2679491924311227,
+      "mu_with_30pct_allowance": 0.34833395016045954
+    },
+    {
+      "angle_deg": 20,
+      "normal_N": 6.56348984225575,
+      "downslope_N": 2.388914935489665,
+      "mu_min": 0.36397023426620234,
+      "mu_with_30pct_allowance": 0.47316130454606303
+    },
+    {
+      "angle_deg": 30,
+      "normal_N": 6.048944958321245,
+      "downslope_N": 3.4923599999999997,
+      "mu_min": 0.5773502691896257,
+      "mu_with_30pct_allowance": 0.7505553499465135
+    }
+  ],
+  "torque": {
+    "r_mm": 62.73188543264222,
+    "shoulder_15_Nm": 0.08956502789040692,
+    "shoulder_15_kgfcm": 0.9133091105566826,
+    "elbow_sit_Nm": 0.05141603214573058,
+    "elbow_sit_kgfcm": 0.524297615859958,
+    "foot_lift_mm": 10.918673721012212
+  },
+  "bench": {
+    "records": 3434,
+    "mode_counts": {
+      "OFF": 402,
+      "SIT": 173,
+      "STAND": 121,
+      "E-STOP": 257,
+      "CALIBRATE": 2167,
+      "FREEZE": 1,
+      "WALK": 313
+    },
+    "rest_n": 593,
+    "rest_voltage_mean_V": 7.971011804384485,
+    "stand_walk_n": 434,
+    "stand_walk_current_mean_A": 0.7396313364055299,
+    "stand_walk_voltage_mean_V": 6.740852534562212,
+    "stand_walk_mean_VI_W": 4.838634101382489,
+    "maximum_logged_current_A": 1.1,
+    "minimum_voltage_above_5V_V": 6.18,
+    "fit_intercept_V": 7.939462222058955,
+    "fit_slope_V_per_A": -1.6204626359222554,
+    "notes": "Printed serial samples, not independent trials. No reliable elapsed-time column; no time integration or ramp statistics."
+  }
+}

@@ -1,0 +1,1 @@
+trial_id,date_time,robot_revision,firmware_hash,condition,pad,auto_traction,peel,tail,set_point_deg,sensor_pitch_deg,elapsed_s,distance_m,voltage_V,current_A,energy_J,calibrated_slip,success,observer_notes

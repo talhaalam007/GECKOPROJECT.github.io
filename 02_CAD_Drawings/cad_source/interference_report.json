@@ -1,0 +1,53 @@
+{
+ "checks": 456,
+ "collisions": [
+  [
+   "foot roll-40.0 a-10 vs forearm",
+   0.82
+  ],
+  [
+   "foot roll40.0 a-10 vs forearm",
+   0.88
+  ],
+  [
+   "foot roll-40.0 a0 vs forearm",
+   0.91
+  ],
+  [
+   "foot roll40.0 a0 vs forearm",
+   0.91
+  ],
+  [
+   "foot roll-40.0 a12 vs forearm",
+   0.79
+  ],
+  [
+   "foot roll40.0 a12 vs forearm",
+   0.9
+  ],
+  [
+   "foot rollNone a45 vs forearm",
+   0.85
+  ],
+  [
+   "foot roll-40.0 a45 vs forearm",
+   0.85
+  ],
+  [
+   "foot roll40.0 a45 vs forearm",
+   0.86
+  ],
+  [
+   "foot rollNone a60 vs forearm",
+   0.85
+  ],
+  [
+   "foot roll-40.0 a60 vs forearm",
+   0.85
+  ],
+  [
+   "foot roll40.0 a60 vs forearm",
+   0.79
+  ]
+ ]
+}

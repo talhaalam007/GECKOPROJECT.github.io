@@ -1,0 +1,5 @@
+pad,repeat,slide_angle_deg,mu_s=tan(angle),surface,notes
+P0,1,,,ramp board,hard PLA foot (no silicone)
+P1,1,,,ramp board,flat silicone
+P2,1,,,ramp board,lamellae pointing toward the body (drag direction)
+P2R,1,,,ramp board,lamellae reversed

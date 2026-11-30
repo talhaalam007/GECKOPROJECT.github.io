@@ -1,0 +1,13 @@
+part,feature,nominal_mm,tolerance_mm,measured_mm (calipers),pass
+01 Frame,overall length incl. tail tab,205.0,+/-0.5,,
+01 Frame,width,74.0,+/-0.3,,
+01 Frame,shoulder axis spacing (x),150.0,+/-0.3,,
+01 Frame,MG995 pocket length,41.3,+0.2/-0,,
+01 Frame,MG995 pocket width,20.3,+0.2/-0,,
+02 Upper arm,L1 shoulder->elbow axis,58.0,+/-0.2,,
+02 Upper arm,horn pocket diameter,25.5,+0.2/-0,,
+02 Upper arm,SG90 window width,12.8,+0.2/-0,,
+03 Forearm,L2 elbow->pin,34.0,+/-0.2,,
+03 Forearm,thickness,4.5,+/-0.1,,
+04 Foot,clevis gap,5.1,+0.2/-0,,
+04 Foot,pin hole diameter,2.0,+0.1/-0,,

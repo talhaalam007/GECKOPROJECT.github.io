@@ -1,0 +1,34 @@
+{
+  "local_html_links": {
+    "missing": [],
+    "invalid_anchors": [],
+    "pages_checked": 6
+  },
+  "STL_files": 16,
+  "plate_1B_excluded": true,
+  "main_source_preserved": {
+    "GeckoBot.ino": true,
+    "config.h": true,
+    "web_page.h": true
+  },
+  "trial_analysis_tests": {
+    "t_interval_n10": "passed",
+    "empty_and_singleton": "passed",
+    "no_fabricated_empty_trials": "passed",
+    "undefined_energy_at_zero_progress": "passed"
+  },
+  "native_kinematics_check": "520 IK round trips passed",
+  "hardware_validation": "No physical testing or ESP32 target-board compile performed in this review.",
+  "markdown_images": {
+    "missing": []
+  },
+  "javascript_syntax": "site.js, viewer.js and supplied phone interface passed node --check",
+  "report_copies_identical": {
+    "pdf": true,
+    "docx": true
+  },
+  "original_raw_logs_preserved": {
+    "05_RawData_Analysis/raw/serial_log_2026-11-28.txt": true,
+    "05_RawData_Analysis/raw/bench_log_2026-11-30.txt": true
+  }
+}

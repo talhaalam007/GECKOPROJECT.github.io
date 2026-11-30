@@ -1,0 +1,19 @@
+{
+  "desktop": "All six pages visually reviewed at 1363 px browser viewport.",
+  "mobile": {
+    "method": "390 px iframe viewport, 375 px content width after scrollbar",
+    "pages": [
+      "Overview",
+      "Mechanics",
+      "Electronics & control",
+      "Testing",
+      "Build log",
+      "Files"
+    ],
+    "result": "Menu expansion/navigation works; inspected page body widths did not exceed the content viewport."
+  },
+  "model": "GLB parsed successfully. WebGL is unavailable in the browser environment; static fallback visually verified. Interactive WebGL rendering not certified.",
+  "python_source_files_compiled": 13,
+  "portable_CAD_export_fixture": "passed; watertight",
+  "GLB_geometries": 31
+}

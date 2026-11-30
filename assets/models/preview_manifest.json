@@ -1,0 +1,129 @@
+{
+  "note": "Simplified static CAD preview; use original STL files for manufacture. Servo bodies are envelope models; electronics detail is omitted. No measured motion or animation.",
+  "parts": [
+    {
+      "part": "frame",
+      "triangles": 9000
+    },
+    {
+      "part": "hc",
+      "triangles": 2000
+    },
+    {
+      "part": "mg_FL",
+      "triangles": 1500
+    },
+    {
+      "part": "arm_FL_0",
+      "triangles": 5000
+    },
+    {
+      "part": "sg_FL_0",
+      "triangles": 1500
+    },
+    {
+      "part": "fa_FL_0_8",
+      "triangles": 3000
+    },
+    {
+      "part": "ftv2_FL_0_8",
+      "triangles": 4000
+    },
+    {
+      "part": "padv2_FL_0_8",
+      "triangles": 4000
+    },
+    {
+      "part": "mg_FR",
+      "triangles": 1500
+    },
+    {
+      "part": "arm_FR_0",
+      "triangles": 5000
+    },
+    {
+      "part": "sg_FR_0",
+      "triangles": 1500
+    },
+    {
+      "part": "fa_FR_0_8",
+      "triangles": 3000
+    },
+    {
+      "part": "ftv2_FR_0_8",
+      "triangles": 4000
+    },
+    {
+      "part": "padv2_FR_0_8",
+      "triangles": 4000
+    },
+    {
+      "part": "mg_RL",
+      "triangles": 1500
+    },
+    {
+      "part": "arm_RL_0",
+      "triangles": 5000
+    },
+    {
+      "part": "sg_RL_0",
+      "triangles": 1500
+    },
+    {
+      "part": "fa_RL_0_8",
+      "triangles": 3000
+    },
+    {
+      "part": "ftv2_RL_0_8",
+      "triangles": 4000
+    },
+    {
+      "part": "padv2_RL_0_8",
+      "triangles": 4000
+    },
+    {
+      "part": "mg_RR",
+      "triangles": 1500
+    },
+    {
+      "part": "arm_RR_0",
+      "triangles": 5000
+    },
+    {
+      "part": "sg_RR_0",
+      "triangles": 1500
+    },
+    {
+      "part": "fa_RR_0_8",
+      "triangles": 3000
+    },
+    {
+      "part": "ftv2_RR_0_8",
+      "triangles": 4000
+    },
+    {
+      "part": "padv2_RR_0_8",
+      "triangles": 4000
+    },
+    {
+      "part": "tailsg",
+      "triangles": 800
+    },
+    {
+      "part": "tail_0",
+      "triangles": 3000
+    },
+    {
+      "part": "tray",
+      "triangles": 4000
+    },
+    {
+      "part": "battery",
+      "triangles": 1000
+    },
+    {
+      "part": "posts",
+      "triangles": 2000
+    }
+  ]
+}

@@ -1,0 +1,1257 @@
+GECKOBOT — COMPLETE SOURCE COLLECTION
+
+Main firmware and staged tests, supplied revision.
+Read 03_Electronics_Control/CODE_REVIEW.md for known limitations.
+This is a reference collection, not a sketch to upload as one file.
+
+
+==============================================================================
+03_Electronics_Control/firmware/GeckoBot/GeckoBot.ino
+==============================================================================
+
+// =====================================================================
+//  GeckoBot v2  -  ESP32 firmware
+//  MEC482 L3 gecko-inspired adaptive-traction crawler
+//
+//  4x MG995 shoulders (swing), 4x SG90 elbows (lift), 1x SG90 tail
+//  Sensors: MPU6050 (slope), INA219 (servo current/voltage/energy),
+//           HC-SR04 (distance travelled -> speed and slip)
+//  Control: phone web page (WiFi "GeckoBot", open 192.168.4.1)
+//           optional PS4 controller (set USE_PS4 1 in config.h)
+//  Servo power: XL4015 buck at 6.0 V, always live when the battery switch is on. "Servos OFF" = PWM detached (limp).
+//  (Optional relay: set USE_RELAY 1 in config.h.)
+// =====================================================================
+#include <Arduino.h>
+#include "esp_system.h"
+#include <Wire.h>
+#include <WiFi.h>
+#include <WebServer.h>
+#include <Preferences.h>
+#include <LittleFS.h>
+#include <ESP32Servo.h>
+#include "config.h"
+#include "web_page.h"
+#if USE_PS4
+#include <Bluepad32.h>
+#endif
+
+// ------------------------------------------------------------------ state
+enum Mode { M_OFF, M_SIT, M_STAND, M_WALK, M_CAL, M_FREEZE, M_ESTOP };
+const char *MODE_NAME[] = {"OFF", "SIT", "STAND", "WALK", "CALIBRATE", "FREEZE", "E-STOP"};
+Mode mode = M_OFF;
+
+Servo servo[9];
+float trimDeg[9] = {0};          // per-servo trim, saved
+int8_t dirSign[9] = {-1, 1, 1, 1, -1, 1, 1, 1, 1};   // per-servo direction, saved (verify on Calibrate page)
+float jointCmd[9] = {0};         // commanded joint angle (deg, 0 = neutral)
+float jointNow[9] = {0};         // slew-limited angle actually sent
+float calAngle[9] = {0};         // angles requested on the Calibrate page
+float slewDegPerS = 60;
+bool servosAttached = false;
+bool relayOn = false;
+
+// leg table: 0 FL, 1 FR, 2 RL, 3 RR
+const int8_t LEG_SIDE[4] = {1, -1, 1, -1};     // +1 left, -1 right
+const int8_t LEG_FRONT[4] = {1, 1, -1, -1};    // +1 front, -1 rear
+const float TROT_OFF[4] = {0.0f, 0.5f, 0.5f, 0.0f};
+const float CRAWL_OFF[4] = {0.5f, 0.0f, 0.75f, 0.25f};   // lateral-sequence walk LH -> LF -> RH -> RF (static margin >= 0, see report)
+
+// commands
+float cmdV = 0, cmdTurn = 0;     // -1..1
+uint32_t lastCmdMs = 0;
+bool autoTraction = true;
+int gaitManual = -1;             // -1 auto, 0 trot, 1 crawl
+bool tailOn = false;   // tail sway OFF by default - switch on with the TAIL button once the tail is straight and quiet
+int padLabel = 0;                // 0 P0 hard, 1 P1 flat, 2 P2 lamellae, 3 P2-R reversed
+const char *PAD_NAME[] = {"P0", "P1", "P2", "P2R"};
+bool peelOn = true;              // release move at end of stance (ON/OFF experiment)
+float speedScale = 1.0f;
+
+// gait state
+float phase = 0, blend = 0, amp = 0, dutyNow = DUTY_TROT;
+float slipScale = 1.0f, slipPreload = 0.0f;
+int slipHigh = 0, slipLow = 0;
+uint32_t pauseUntil = 0;
+bool climbMode = false;
+float slopeT = 0;
+uint32_t cycles = 0;
+
+// sensors
+float pitch = 0, roll = 0, pitchZero = 0, rollZero = 0, gyroBiasY = 0, gyroBiasX = 0;
+float pitchSlow = 0;   // pitch averaged over ~1.5 s: used for climb decisions so walking vibration can't fake a slope
+bool imuOk = false, inaOk = false;
+float busV = 0, amps = 0, watts = 0, energyJ = 0, maxAmps = 0;
+volatile uint32_t echoStart = 0, echoUs = 0; volatile bool echoNew = false;
+float distMm = -1, distHist[5] = {-1, -1, -1, -1, -1};
+int distIdx = 0;
+float speedMms = 0, slipNow = 0, slipAvg = 0;
+float distAtCycle = -1;
+uint32_t stallSince = 0; int stallCount = 0; uint32_t lastStallMs = 0;
+String msg = "Press POWER to switch on the servos";
+
+// trial + logging
+struct LogRow { uint32_t t; int16_t cmdV, cmdT, stride10, freq100, duty100, blend100, pitch10, roll10, slip100, mA, cV, dist; float energy; uint8_t mode, climb; };
+LogRow *logBuf = nullptr; int logCount = 0;
+bool trialOn = false; int trialNo = 0;
+uint32_t trialStartMs = 0; float trialStartDist = -1, trialStartE = 0, trialSlipSum = 0, trialPitchSum = 0; int trialSlipN = 0, trialPitchN = 0, trialStalls = 0;
+String lastSummary = "";
+
+WebServer server(80);
+Preferences prefs;
+
+// ------------------------------------------------------------------ helpers
+static inline float clampf(float x, float a, float b) { return x < a ? a : (x > b ? b : x); }
+static inline float lerpf(float a, float b, float t) { return a + (b - a) * t; }
+static inline float wrap01(float x) { x = fmodf(x, 1.0f); return x < 0 ? x + 1.0f : x; }
+static inline float wrapHalf(float x) { x = wrap01(x + 0.5f) - 0.5f; return x; }
+
+// ------------------------------------------------------------------ settings
+void loadSettings() {
+  prefs.begin("gecko", true);
+  if (prefs.getBytesLength("trim") == sizeof(trimDeg)) prefs.getBytes("trim", trimDeg, sizeof(trimDeg));
+  if (prefs.getBytesLength("dir") == sizeof(dirSign)) prefs.getBytes("dir", dirSign, sizeof(dirSign));
+  pitchZero = prefs.getFloat("pz", 0); rollZero = prefs.getFloat("rz", 0);
+  trialNo = prefs.getInt("trial", 0);
+  prefs.end();
+}
+void saveSettings() {
+  prefs.begin("gecko", false);
+  prefs.putBytes("trim", trimDeg, sizeof(trimDeg)); prefs.putBytes("dir", dirSign, sizeof(dirSign));
+  prefs.putFloat("pz", pitchZero); prefs.putFloat("rz", rollZero);
+  prefs.putInt("trial", trialNo);
+  prefs.end();
+}
+
+// ------------------------------------------------------------------ power + servos
+void relaySet(bool on) {
+  // Relay board powered from 3V3 (low-level trigger): LOW = ON, HIGH = OFF (tested on your board)
+#if USE_RELAY
+  pinMode(PIN_RELAY, OUTPUT); digitalWrite(PIN_RELAY, on ? LOW : HIGH);
+  if (on != relayOn) Serial.println(on ? ">> RELAY ON (servo power connected)" : ">> RELAY OFF (servo power cut)");
+#else
+  if (on != relayOn) Serial.println(on ? ">> SERVOS ON (PWM attached)" : ">> SERVOS OFF (PWM detached - servos go limp)");
+#endif
+  relayOn = on;
+}
+void attachServos() {
+  if (servosAttached) return;
+  for (int i = 0; i < 9; i++) { servo[i].setPeriodHertz(50); servo[i].attach(SERVO_PIN[i], US_MIN, US_MAX); }
+  servosAttached = true;
+}
+void detachServos() {
+  if (!servosAttached) return;
+  for (int i = 0; i < 9; i++) servo[i].detach();
+  servosAttached = false;
+}
+void writeServo(int i, float deg) {
+  float us = US_CENTER + dirSign[i] * (deg + trimDeg[i]) * US_PER_DEG;
+  servo[i].writeMicroseconds((int)clampf(us, US_MIN, US_MAX));
+}
+float jointLimit(int i, float a) {
+  if (i == 8) return clampf(a, -TAIL_LIMIT, TAIL_LIMIT);
+  if (i % 2 == 0) return clampf(a, -PSI_LIMIT, PSI_LIMIT);
+  return clampf(a, ALPHA_MIN, ALPHA_MAX);
+}
+void sitPose() { for (int l = 0; l < 4; l++) { jointCmd[2 * l] = 0; jointCmd[2 * l + 1] = ALPHA_SIT; } jointCmd[8] = 0; }
+
+void powerOn() {
+  if (relayOn) return;
+  sitPose();
+  for (int i = 0; i < 9; i++) jointNow[i] = jointCmd[i];
+  relaySet(true);
+  delay(50);
+  for (int i = 0; i < 9; i++) {          // start the servos ONE AT A TIME: a small current spike each,
+    servo[i].setPeriodHertz(50);          // instead of one huge spike that can restart the ESP32
+    servo[i].attach(SERVO_PIN[i], US_MIN, US_MAX);
+    writeServo(i, jointNow[i]);
+    delay(250);
+  }
+  servosAttached = true;
+  mode = M_SIT; slewDegPerS = 60; msg = "Servos ON - sitting. Press STAND.";
+}
+void powerOff(const char *why) {
+  relaySet(false); delay(20); detachServos();
+  mode = M_OFF; cmdV = cmdTurn = 0; amp = 0;
+  if (trialOn) { trialOn = false; }
+  msg = why;
+}
+void eStop(const char *why) { powerOff(why); mode = M_ESTOP; }
+
+// ------------------------------------------------------------------ MPU6050 (raw registers, no library)
+#define MPU 0x68
+bool mpuWrite(uint8_t r, uint8_t v) { Wire.beginTransmission(MPU); Wire.write(r); Wire.write(v); return Wire.endTransmission() == 0; }
+bool mpuRead(int16_t *ax, int16_t *ay, int16_t *az, int16_t *gx, int16_t *gy) {
+  Wire.beginTransmission(MPU); Wire.write(0x3B); if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom(MPU, 14) != 14) return false;
+  uint8_t b[14]; for (int i = 0; i < 14; i++) b[i] = Wire.read();
+  *ax = (b[0] << 8) | b[1]; *ay = (b[2] << 8) | b[3]; *az = (b[4] << 8) | b[5];
+  *gx = (b[8] << 8) | b[9]; *gy = (b[10] << 8) | b[11];
+  return true;
+}
+void imuBegin() {
+  imuOk = mpuWrite(0x6B, 0x00) && mpuWrite(0x1A, 0x05) && mpuWrite(0x1B, 0x00) && mpuWrite(0x1C, 0x00);
+  if (!imuOk) return;
+  delay(100);
+  float sx = 0, sy = 0; int n = 0; int16_t ax, ay, az, gx, gy;
+  for (int i = 0; i < 200; i++) { if (mpuRead(&ax, &ay, &az, &gx, &gy)) { sx += gx; sy += gy; n++; } delay(3); }
+  if (n) { gyroBiasX = sx / n; gyroBiasY = sy / n; }
+  if (mpuRead(&ax, &ay, &az, &gx, &gy)) {
+    pitch = atan2f(ax, sqrtf((float)ay * ay + (float)az * az)) * 57.2958f - pitchZero;
+    roll = atan2f(ay, az) * 57.2958f - rollZero;
+    pitchSlow = pitch;
+  }
+}
+void imuUpdate(float dt) {
+  if (!imuOk) return;
+  int16_t ax, ay, az, gx, gy;
+  if (!mpuRead(&ax, &ay, &az, &gx, &gy)) return;
+  float pAcc = atan2f(ax, sqrtf((float)ay * ay + (float)az * az)) * 57.2958f - pitchZero;
+  float rAcc = atan2f(ay, az) * 57.2958f - rollZero;
+  float pRate = IMU_GYRO_SIGN * (gy - gyroBiasY) / 131.0f;      // deg/s
+  float rRate = (gx - gyroBiasX) / 131.0f;
+  pitch = 0.98f * (pitch + pRate * dt) + 0.02f * pAcc;
+  float rPred = roll + rRate * dt;
+  float dr = rAcc - rPred; while (dr > 180) dr -= 360; while (dr < -180) dr += 360;   // no jumps at +-180 deg
+  roll = rPred + 0.02f * dr; while (roll > 180) roll -= 360; while (roll < -180) roll += 360;
+  pitchSlow += (pitch - pitchSlow) * clampf(dt / 1.5f, 0, 1);
+}
+
+// ------------------------------------------------------------------ INA219 (raw registers, 0.1 ohm shunt)
+#define INA 0x40
+bool inaWrite16(uint8_t r, uint16_t v) { Wire.beginTransmission(INA); Wire.write(r); Wire.write(v >> 8); Wire.write(v & 0xFF); return Wire.endTransmission() == 0; }
+bool inaRead16(uint8_t r, int16_t *v) {
+  Wire.beginTransmission(INA); Wire.write(r); if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom(INA, 2) != 2) return false;
+  *v = (Wire.read() << 8) | Wire.read(); return true;
+}
+void inaBegin() { inaOk = inaWrite16(0x00, 0x399F); }
+void inaUpdate(float dt) {
+  if (!inaOk) return;
+  int16_t sh, bus;
+  if (!inaRead16(0x01, &sh) || !inaRead16(0x02, &bus)) return;
+  amps = sh * 1e-4f;                                // 10 uV per bit / 0.1 ohm
+  busV = ((uint16_t)bus >> 3) * 0.004f;
+  watts = busV * fabsf(amps);
+  energyJ += watts * dt;
+  if (amps > maxAmps) maxAmps = amps;
+}
+
+// ------------------------------------------------------------------ HC-SR04 (interrupt timed)
+void IRAM_ATTR echoIsr() {
+  if (digitalRead(PIN_ECHO)) echoStart = micros();
+  else { echoUs = micros() - echoStart; echoNew = true; }
+}
+void sonarTrigger() { digitalWrite(PIN_TRIG, HIGH); delayMicroseconds(10); digitalWrite(PIN_TRIG, LOW); }
+void sonarUpdate() {
+  if (!echoNew) return;
+  echoNew = false;
+  float d = echoUs * 0.1715f;                       // mm (speed of sound 343 m/s, there and back)
+  if (d < 20 || d > 3000) return;
+  distHist[distIdx] = d; distIdx = (distIdx + 1) % 5;
+  float s[5]; int n = 0;
+  for (int i = 0; i < 5; i++) if (distHist[i] > 0) s[n++] = distHist[i];
+  for (int i = 0; i < n; i++) for (int j = i + 1; j < n; j++) if (s[j] < s[i]) { float t = s[i]; s[i] = s[j]; s[j] = t; }
+  if (n) distMm = s[n / 2];
+}
+
+// ------------------------------------------------------------------ kinematics
+// foot forward position X (mm, relative to the shoulder axis) + elbow angle alpha -> shoulder swing psi (deg)
+float footXoff(int leg) { return LEG_SIDE[leg] * X_OFF; }
+float ikPsi(int leg, float X, float alphaDeg) {
+  float r = L1 + L2 * sinf(alphaDeg / 57.2958f);
+  float xo = footXoff(leg);
+  float R = sqrtf(r * r + xo * xo);
+  float s = clampf(X / R, -0.95f, 0.95f);
+  return (asinf(s) - atan2f(xo, r)) * 57.2958f;
+}
+
+// ------------------------------------------------------------------ gait engine
+void gaitStep(float dt) {
+  // --- slope -> traction schedule (the sensor-triggered traction adjustment)
+  float p = imuOk ? pitchSlow : 0;
+  slopeT = autoTraction ? clampf((p - SLOPE_START) / (SLOPE_FULL - SLOPE_START), 0, 1) : 0;
+  if (autoTraction) { if (!climbMode && p > CLIMB_ON) climbMode = true; if (climbMode && p < CLIMB_OFF) climbMode = false; }
+  else climbMode = false;
+  float blendTarget = gaitManual >= 0 ? (float)gaitManual : (climbMode ? 1.0f : 0.0f);
+  float db = clampf(blendTarget - blend, -0.3f * dt, 0.3f * dt); blend += db;
+  dutyNow = lerpf(DUTY_TROT, DUTY_CRAWL, blend);
+  float strideBase = lerpf(STRIDE_FLAT, STRIDE_CLIMB, slopeT) * slipScale;
+  float freq = lerpf(FREQ_FLAT, FREQ_CLIMB, slopeT) * speedScale * (0.7f + 0.3f * slipScale);
+  // --- command
+  float v = cmdV, t = cmdTurn;
+  bool moving = fabsf(v) > 0.05f || fabsf(t) > 0.05f;
+  if (millis() < pauseUntil) moving = false;
+  float ampTarget = moving ? 1.0f : 0.0f;
+  amp += clampf(ampTarget - amp, -2.0f * dt, 2.0f * dt);
+  float sL = strideBase * clampf(v + TURN_GAIN * t, -1, 1);
+  float sR = strideBase * clampf(v - TURN_GAIN * t, -1, 1);
+  if (!moving && amp > 0) { sL = sR = 0; }
+  if (amp > 0.001f) {
+    float before = phase;
+    phase = wrap01(phase + freq * dt);
+    if (phase < before) {           // one full cycle completed
+      cycles++;
+      float strideAvg = 0.5f * (fabsf(sL) + fabsf(sR)) * amp;
+      if (distMm > 0 && distAtCycle > 0 && v > 0.1f && strideAvg > 5) {
+        float adv = distAtCycle - distMm;          // robot walks toward the target board
+        slipNow = clampf(1.0f - adv / strideAvg, -1, 1);
+        slipAvg = 0.7f * slipAvg + 0.3f * slipNow;
+        if (trialOn) { trialSlipSum += slipNow; trialSlipN++; }
+        if (autoTraction && (climbMode || trialOn)) {   // slip feedback only on slopes / in trials (on flat ground it just shrank the steps)
+          if (adv < -10) { pauseUntil = millis() + 1000; slipPreload = clampf(slipPreload + 2, 0, 6); msg = "Sliding back - anchoring"; }
+          if (slipNow > SLIP_HIGH) { slipHigh++; slipLow = 0; } else if (slipNow < SLIP_LOW) { slipLow++; slipHigh = 0; } else { slipHigh = slipLow = 0; }
+          if (slipHigh >= 2) { slipScale = clampf(slipScale * 0.8f, 0.5f, 1.0f); slipPreload = clampf(slipPreload + 1, 0, 6); slipHigh = 0; }
+          if (slipLow >= 5) { slipScale = clampf(slipScale + 0.05f, 0.5f, 1.0f); slipPreload = clampf(slipPreload - 0.5f, 0, 6); slipLow = 0; }
+        }
+      }
+      distAtCycle = distMm;
+    }
+  }
+  if (!climbMode && !trialOn) { slipScale = 1.0f; slipPreload = 0; }   // flat walking: always full-size steps
+  // --- legs
+  for (int leg = 0; leg < 4; leg++) {
+    float off = TROT_OFF[leg] + blend * wrapHalf(CRAWL_OFF[leg] - TROT_OFF[leg]);
+    float ph = wrap01(phase + off);
+    float S = (LEG_SIDE[leg] > 0 ? sL : sR) * amp;
+    float x, a;
+    float touch = ALPHA_TOUCH + slipPreload;
+    if (ph < dutyNow) {                                   // stance: foot pushes backward
+      float s = ph / dutyNow;
+      x = S * 0.5f - S * s;
+      if (s < ATTACH_FRAC) a = ALPHA_STANCE + touch * (1 - s / ATTACH_FRAC) * amp;            // land outward, pull inward (preload)
+      else if (s > 1 - DETACH_FRAC) a = ALPHA_STANCE + (peelOn ? ALPHA_PEEL : 0) * ((s - (1 - DETACH_FRAC)) / DETACH_FRAC) * amp;  // release
+      else a = ALPHA_STANCE;
+    } else {                                              // swing: lift, carry forward, lower
+      float u = (ph - dutyNow) / (1 - dutyNow);
+      x = -S * 0.5f + S * (1 - cosf(PI * u)) * 0.5f;
+      a = ALPHA_STANCE + lerpf(peelOn ? ALPHA_PEEL : 0, touch, u) * amp + (ALPHA_LIFT - ALPHA_STANCE) * sinf(PI * u) * amp;
+    }
+    float X0 = footXoff(leg) + LEG_FRONT[leg] * POSTURE_SHIFT * slopeT;
+    jointCmd[2 * leg + 1] = a;
+    jointCmd[2 * leg] = ikPsi(leg, X0 + x, a);
+  }
+  jointCmd[8] = tailOn ? TAIL_AMP * sinf(2 * PI * phase) * amp - 12.0f * t : 0;
+}
+
+void standPose() {
+  for (int leg = 0; leg < 4; leg++) {
+    jointCmd[2 * leg + 1] = ALPHA_STANCE;
+    jointCmd[2 * leg] = ikPsi(leg, footXoff(leg) + LEG_FRONT[leg] * POSTURE_SHIFT * slopeT, ALPHA_STANCE);
+  }
+  jointCmd[8] = 0;
+}
+
+void servoUpdate(float dt) {
+  if (!servosAttached) return;
+  float step = slewDegPerS * dt;
+  for (int i = 0; i < 9; i++) {
+    float target = jointLimit(i, jointCmd[i]);
+    jointNow[i] += clampf(target - jointNow[i], -step, step);
+    writeServo(i, jointNow[i]);
+  }
+}
+
+// ------------------------------------------------------------------ trials + log
+void logRow() {
+  if (!logBuf || logCount >= LOG_ROWS) return;
+  LogRow &r = logBuf[logCount++];
+  r.t = millis() - trialStartMs; r.cmdV = cmdV * 1000; r.cmdT = cmdTurn * 1000;
+  r.stride10 = lerpf(STRIDE_FLAT, STRIDE_CLIMB, slopeT) * slipScale * 10; r.freq100 = lerpf(FREQ_FLAT, FREQ_CLIMB, slopeT) * 100;
+  r.duty100 = dutyNow * 100; r.blend100 = blend * 100; r.pitch10 = pitch * 10; r.roll10 = roll * 10;
+  r.slip100 = slipNow * 100; r.mA = amps * 1000; r.cV = busV * 100; r.dist = distMm; r.energy = energyJ - trialStartE;
+  r.mode = mode; r.climb = climbMode;
+}
+void trialStart() {
+  if (mode != M_STAND && mode != M_WALK) { msg = "Stand up first"; return; }
+  trialNo++; saveSettings();
+  logCount = 0; trialOn = true; trialStartMs = millis(); trialStartDist = distMm; trialStartE = energyJ;
+  trialSlipSum = trialPitchSum = 0; trialSlipN = trialPitchN = 0; trialStalls = 0; maxAmps = 0;
+  slipScale = 1; slipPreload = 0; distAtCycle = distMm;
+  mode = M_WALK; msg = "Trial " + String(trialNo) + " running";
+}
+void trialStop(const char *why) {
+  if (!trialOn) return;
+  trialOn = false; cmdV = cmdTurn = 0;
+  float tS = (millis() - trialStartMs) / 1000.0f;
+  float dmm = (trialStartDist > 0 && distMm > 0) ? trialStartDist - distMm : -1;
+  float E = energyJ - trialStartE;
+  float spd = (dmm > 0 && tS > 0) ? dmm / tS : 0;
+  float slip = trialSlipN ? trialSlipSum / trialSlipN : 0;
+  float slope = trialPitchN ? trialPitchSum / trialPitchN : pitch;
+  float epm = dmm > 10 ? E / (dmm / 1000.0f) : 0;
+  bool ok = dmm >= TRIAL_DIST_MM;
+  char line[220];
+  snprintf(line, sizeof(line), "%d,%s,%d,%d,%d,%d,%.1f,%.1f,%.0f,%.1f,%.3f,%.1f,%.0f,%.2f,%d,%d,%s\n",
+           trialNo, PAD_NAME[padLabel], peelOn, autoTraction, tailOn, gaitManual, slope, tS, dmm, spd, slip, E, epm, maxAmps, trialStalls, ok, why);
+  lastSummary = String(line);
+  bool newFile = !LittleFS.exists("/trials.csv");
+  File f = LittleFS.open("/trials.csv", FILE_APPEND);
+  if (f) {
+    if (newFile) f.print("trial,pad,peel,auto_traction,tail,gait_manual,mean_pitch_deg,time_s,distance_mm,speed_mm_s,mean_slip,energy_J,energy_per_m_J,max_current_A,stalls,reached_0p5m,end_reason\n");
+    f.print(line); f.close();
+  }
+  msg = String("Trial ") + trialNo + " done: " + (ok ? "reached 0.5 m" : "did not reach 0.5 m") + " (" + why + ")";
+}
+void trialCheck() {
+  if (!trialOn) return;
+  cmdV = 1.0f; cmdTurn = 0; lastCmdMs = millis();
+  trialPitchSum += pitch; trialPitchN++;
+  if (trialStartDist > 0 && distMm > 0 && trialStartDist - distMm >= TRIAL_DIST_MM) trialStop("distance");
+  else if ((millis() - trialStartMs) / 1000.0f > TRIAL_MAX_S) trialStop("timeout");
+}
+
+// ------------------------------------------------------------------ safety
+void safetyCheck() {
+  if (!relayOn) return;
+  if (inaOk && amps > STALL_AMPS) {
+    if (!stallSince) stallSince = millis();
+    if (millis() - stallSince > STALL_MS) {
+      stallSince = 0; trialStalls++;
+      stallCount = (millis() - lastStallMs < 10000) ? stallCount + 1 : 1; lastStallMs = millis();
+      pauseUntil = millis() + 1000; slipScale = clampf(slipScale * 0.8f, 0.5f, 1.0f);
+      msg = "Stall detected - pausing";
+      if (stallCount >= 3) { trialStop("stall"); eStop("3 stalls in 10 s - power cut. Check for a jammed leg."); }
+    }
+  } else stallSince = 0;
+  static uint32_t lowSince = 0;
+  bool lowNow = (amps < 0.3f && busV < SUPPLY_MIN_V) || busV < SUPPLY_SAG_MIN_V;   // judge at rest; under load only a deep sag counts
+  if (inaOk && busV > 0.5f && lowNow) {
+    if (!lowSince) lowSince = millis();
+    if (millis() - lowSince > SUPPLY_LOW_MS && (mode == M_WALK || mode == M_STAND)) {
+      trialStop("battery low"); mode = M_SIT; cmdV = cmdTurn = 0; amp = 0; slewDegPerS = 60;
+      msg = "Battery low (" + String(busV, 2) + " V) - recharge the batteries";
+    }
+  } else lowSince = 0;
+  if (!trialOn && (mode == M_WALK) && millis() - lastCmdMs > LINK_TIMEOUT_MS) { cmdV = cmdTurn = 0; }
+}
+
+// ------------------------------------------------------------------ web server
+String jsonState() {
+  String s = "{";
+  s += "\"mode\":\"" + String(MODE_NAME[mode]) + "\",\"power\":" + String(relayOn ? 1 : 0);
+  s += ",\"pitch\":" + String(pitch, 1) + ",\"roll\":" + String(roll, 1);
+  s += ",\"dist\":" + String(distMm, 0) + ",\"speed\":" + String(speedMms, 1) + ",\"slip\":" + String(slipAvg * 100, 0);
+  s += ",\"V\":" + String(busV, 2) + ",\"I\":" + String(amps, 2) + ",\"P\":" + String(watts, 1) + ",\"E\":" + String(energyJ, 0);
+  s += ",\"climb\":" + String(climbMode ? 1 : 0) + ",\"t\":" + String(slopeT, 2) + ",\"blend\":" + String(blend, 2) + ",\"duty\":" + String(dutyNow, 2);
+  s += ",\"stride\":" + String(lerpf(STRIDE_FLAT, STRIDE_CLIMB, slopeT) * slipScale, 0);
+  s += ",\"auto\":" + String(autoTraction ? 1 : 0) + ",\"gait\":" + String(gaitManual) + ",\"tail\":" + String(tailOn ? 1 : 0);
+  s += ",\"pad\":\"" + String(PAD_NAME[padLabel]) + "\",\"peel\":" + String(peelOn ? 1 : 0) + ",\"speedScale\":" + String(speedScale, 2);
+  s += ",\"trial\":" + String(trialOn ? 1 : 0) + ",\"trialNo\":" + String(trialNo) + ",\"rows\":" + String(logCount);
+  s += ",\"imu\":" + String(imuOk ? 1 : 0) + ",\"ina\":" + String(inaOk ? 1 : 0);
+  s += ",\"msg\":\"" + msg + "\",\"summary\":\"" + lastSummary.substring(0, lastSummary.length() > 0 ? lastSummary.length() - 1 : 0) + "\"";
+  s += ",\"trim\":["; for (int i = 0; i < 9; i++) { s += String(trimDeg[i], 1); if (i < 8) s += ","; }
+  s += "],\"dir\":["; for (int i = 0; i < 9; i++) { s += String(dirSign[i]); if (i < 8) s += ","; }
+  s += "],\"joint\":["; for (int i = 0; i < 9; i++) { s += String(jointNow[i], 1); if (i < 8) s += ","; }
+  s += "]}";
+  return s;
+}
+void handleState() { server.send(200, "application/json", jsonState()); }
+void handleCmd() {
+  if (server.hasArg("v")) cmdV = clampf(server.arg("v").toFloat(), -1, 1);
+  if (server.hasArg("t")) cmdTurn = clampf(server.arg("t").toFloat(), -1, 1);
+  lastCmdMs = millis();
+  if ((fabsf(cmdV) > 0.05f || fabsf(cmdTurn) > 0.05f) && mode == M_STAND) mode = M_WALK;
+  server.send(200, "text/plain", "ok");
+}
+void doAction(const String &a, const String &val) {
+  Serial.printf(">> BUTTON received: %s %s\n", a.c_str(), val.c_str());
+  if (a == "power") { if (relayOn) powerOff("Servos OFF"); else powerOn(); }
+  else if (a == "estop") { trialStop("e-stop"); eStop("EMERGENCY STOP - press POWER to restart"); }
+  else if (a == "stand") { if (relayOn) { mode = M_STAND; slewDegPerS = 60; cmdV = cmdTurn = 0; amp = 0; msg = "Standing"; } }
+  else if (a == "sit") { if (relayOn) { trialStop("sit"); mode = M_SIT; slewDegPerS = 60; cmdV = cmdTurn = 0; amp = 0; msg = "Sitting"; } }
+  else if (a == "freeze") { if (relayOn) { trialStop("freeze"); mode = M_FREEZE; msg = "Frozen - holding pose"; } }
+  else if (a == "trial") { if (trialOn) trialStop("user stop"); else trialStart(); }
+  else if (a == "auto") { autoTraction = !autoTraction; msg = autoTraction ? "Auto traction ON" : "Auto traction OFF"; }
+  else if (a == "gait") { gaitManual = val.toInt(); }
+  else if (a == "tail") { tailOn = !tailOn; }
+  else if (a == "pad") { padLabel = constrain(val.toInt(), 0, 3); }
+  else if (a == "peel") { peelOn = !peelOn; }
+  else if (a == "speed") { speedScale = clampf(val.toFloat(), 0.3f, 1.3f); }
+  else if (a == "zero") { pitchZero += pitch; rollZero += roll; pitch = roll = pitchSlow = 0; saveSettings(); msg = "Tilt sensor zeroed"; }
+  else if (a == "cal") { if (relayOn) { mode = M_CAL; slewDegPerS = 90; for (int i = 0; i < 9; i++) calAngle[i] = 0; msg = "Calibrate mode"; } }
+  else if (a == "clearlog") { LittleFS.remove("/trials.csv"); msg = "Trial summary file cleared"; }
+}
+void handleAct() { doAction(server.arg("a"), server.arg("v")); server.send(200, "text/plain", "ok"); }
+void handleCal() {
+  int ch = server.arg("ch").toInt();
+  if (ch < 0 || ch > 8) { server.send(400, "text/plain", "bad channel"); return; }
+  if (server.hasArg("trim")) trimDeg[ch] = clampf(server.arg("trim").toFloat(), -30, 30);
+  if (server.hasArg("dir")) dirSign[ch] = server.arg("dir").toInt() < 0 ? -1 : 1;
+  if (server.hasArg("ang")) calAngle[ch] = server.arg("ang").toFloat();
+  server.send(200, "text/plain", "ok");
+}
+void handleSave() { saveSettings(); msg = "Calibration saved"; server.send(200, "text/plain", "saved"); }
+void handleLog() {
+  server.sendHeader("Content-Disposition", "attachment; filename=trial_" + String(trialNo) + "_log.csv");
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  server.send(200, "text/csv", "");
+  server.sendContent("t_ms,trial,pad,peel,auto,mode,climb,cmd_speed,cmd_turn,stride_mm,freq_hz,duty,gait_blend,pitch_deg,roll_deg,distance_mm,slip,current_A,voltage_V,energy_J\n");
+  String chunk; char line[180];
+  for (int i = 0; i < logCount; i++) {
+    LogRow &r = logBuf[i];
+    snprintf(line, sizeof(line), "%lu,%d,%s,%d,%d,%s,%d,%.3f,%.3f,%.1f,%.2f,%.2f,%.2f,%.1f,%.1f,%d,%.2f,%.3f,%.2f,%.2f\n",
+             (unsigned long)r.t, trialNo, PAD_NAME[padLabel], peelOn, autoTraction, MODE_NAME[r.mode], r.climb, r.cmdV / 1000.0, r.cmdT / 1000.0,
+             r.stride10 / 10.0, r.freq100 / 100.0, r.duty100 / 100.0, r.blend100 / 100.0, r.pitch10 / 10.0, r.roll10 / 10.0, r.dist, r.slip100 / 100.0,
+             r.mA / 1000.0, r.cV / 100.0, r.energy);
+    chunk += line;
+    if (chunk.length() > 2000) { server.sendContent(chunk); chunk = ""; }
+  }
+  if (chunk.length()) server.sendContent(chunk);
+  server.sendContent("");
+}
+void handleTrials() {
+  if (!LittleFS.exists("/trials.csv")) { server.send(200, "text/csv", "no trials yet\n"); return; }
+  File f = LittleFS.open("/trials.csv", "r");
+  server.sendHeader("Content-Disposition", "attachment; filename=trials_summary.csv");
+  server.streamFile(f, "text/csv"); f.close();
+}
+void handleRoot() { server.send_P(200, "text/html", PAGE); }
+
+// ------------------------------------------------------------------ optional PS4
+#if USE_PS4
+ControllerPtr pad = nullptr;
+uint16_t lastButtons = 0; uint8_t lastMisc = 0, lastDpad = 0; uint32_t padSeenMs = 0;
+void onConnected(ControllerPtr c) {
+  if (!pad) { pad = c; msg = "PS4 controller connected"; Serial.println(msg);
+    BP32.enableNewBluetoothConnections(false); }   // stop Bluetooth searching -> frees the radio for the WiFi hotspot
+}
+void onDisconnected(ControllerPtr c) {
+  if (pad == c) { pad = nullptr; cmdV = cmdTurn = 0; msg = "PS4 controller lost - stopped"; Serial.println(msg);
+    BP32.enableNewBluetoothConnections(true); }    // search again so it can reconnect
+}
+void ps4Update() {
+  BP32.update();
+  if (!pad || !pad->isConnected()) return;
+  float ly = -pad->axisY() / 512.0f, lx = pad->axisX() / 512.0f, rx = pad->axisRX() / 512.0f;
+  if (fabsf(ly) < 0.12f) ly = 0;
+  if (fabsf(lx) < 0.12f) lx = 0;
+  if (fabsf(rx) < 0.12f) rx = 0;
+  float r2 = pad->throttle() / 1023.0f;
+  if (!trialOn) {
+    if (fabsf(rx) > 0) { cmdV = 0; cmdTurn = rx; } else { cmdV = ly * (0.5f + 0.5f * r2); cmdTurn = lx; }
+    lastCmdMs = millis();
+    if ((fabsf(cmdV) > 0.05f || fabsf(cmdTurn) > 0.05f) && mode == M_STAND) mode = M_WALK;
+  }
+  uint16_t b = pad->buttons(); uint16_t pressed = b & ~lastButtons; lastButtons = b;
+  uint8_t m = pad->miscButtons(); uint8_t mp = m & ~lastMisc; lastMisc = m;
+  uint8_t d = pad->dpad(); uint8_t dp = d & ~lastDpad; lastDpad = d;
+  if (pressed & 0x0001) doAction(mode == M_SIT || mode == M_OFF ? "stand" : "sit", "");   // Cross
+  if (pressed & 0x0002) doAction("freeze", "");                                           // Circle
+  if (pressed & 0x0004) doAction("trial", "");                                            // Square
+  if (pressed & 0x0008) doAction("auto", "");                                             // Triangle
+  if (pressed & 0x0010) gaitManual = 0;                                                   // L1 = trot
+  if (pressed & 0x0020) gaitManual = 1;                                                   // R1 = crawl
+  if (mp & 0x04) doAction("estop", "");                                                   // OPTIONS
+  if (mp & 0x02) doAction("zero", "");                                                    // SHARE
+  if (mp & 0x01) doAction("power", "");                                                   // PS button
+  if (dp & 0x01) speedScale = clampf(speedScale + 0.1f, 0.3f, 1.3f);
+  if (dp & 0x02) speedScale = clampf(speedScale - 0.1f, 0.3f, 1.3f);
+  if (dp & 0x04) padLabel = (padLabel + 1) % 4;
+  if (dp & 0x08) doAction("tail", "");
+  static Mode shown = M_OFF; static bool shownClimb = false;
+  if (mode != shown || climbMode != shownClimb) {
+    shown = mode; shownClimb = climbMode;
+    if (mode == M_ESTOP || mode == M_OFF) pad->setColorLED(255, 0, 0);
+    else if (climbMode) pad->setColorLED(255, 120, 0);
+    else pad->setColorLED(0, 255, 0);
+  }
+  static float lastSlip = 0;
+  if (slipNow > SLIP_HIGH && lastSlip <= SLIP_HIGH) pad->playDualRumble(0, 200, 0x80, 0x40);
+  lastSlip = slipNow;
+}
+#endif
+
+// ------------------------------------------------------------------ setup / loop
+void setup() {
+  relaySet(false);                       // servo power OFF first thing
+  Serial.begin(115200);
+  delay(200);
+  {
+    esp_reset_reason_t r = esp_reset_reason();
+    const char *why = r == ESP_RST_POWERON ? "power on" : r == ESP_RST_SW ? "software restart" : r == ESP_RST_PANIC ? "CRASH (panic)" :
+                      r == ESP_RST_INT_WDT || r == ESP_RST_TASK_WDT || r == ESP_RST_WDT ? "WATCHDOG (program froze)" :
+                      r == ESP_RST_BROWNOUT ? "BROWNOUT (ESP32 supply voltage dropped!)" : r == ESP_RST_EXT ? "EN button" : "other";
+    Serial.printf("\n\n======== ESP32 STARTED. Reason: %s ========\n", why);
+  }
+  pinMode(PIN_LED, OUTPUT);
+  pinMode(PIN_TRIG, OUTPUT); digitalWrite(PIN_TRIG, LOW);
+  pinMode(PIN_ECHO, INPUT);
+  attachInterrupt(digitalPinToInterrupt(PIN_ECHO), echoIsr, CHANGE);
+  ESP32PWM::allocateTimer(0); ESP32PWM::allocateTimer(1); ESP32PWM::allocateTimer(2); ESP32PWM::allocateTimer(3);
+  loadSettings();
+  Wire.begin(PIN_SDA, PIN_SCL); Wire.setClock(400000);
+  imuBegin(); inaBegin();
+  if (!LittleFS.begin(true)) Serial.println("LittleFS failed");
+  logBuf = (LogRow *)malloc(sizeof(LogRow) * LOG_ROWS);
+  WiFi.mode(WIFI_AP);
+  bool apOk = strlen(WIFI_PASS) ? WiFi.softAP(WIFI_NAME, WIFI_PASS) : WiFi.softAP(WIFI_NAME);
+  Serial.println(apOk ? "WiFi started" : "WiFi FAILED to start");
+  server.on("/", handleRoot); server.on("/state", handleState); server.on("/cmd", handleCmd);
+  server.on("/act", handleAct); server.on("/cal", handleCal); server.on("/save", handleSave);
+  server.on("/log.csv", handleLog); server.on("/trials.csv", handleTrials);
+  server.begin();
+#if USE_PS4
+  BP32.setup(&onConnected, &onDisconnected);
+#endif
+  Serial.printf("GeckoBot ready. WiFi %s / %s  ->  http://%s  IMU:%d INA219:%d\n", WIFI_NAME, WIFI_PASS, WiFi.softAPIP().toString().c_str(), imuOk, inaOk);
+  if (!imuOk) msg = "Tilt sensor (MPU6050) not found - check wiring";
+  else if (!inaOk) msg = "Current sensor (INA219) not found - check wiring";
+}
+
+uint32_t lastCtrlUs = 0, lastSonarMs = 0, lastLogMs = 0, lastPrintMs = 0, lastSpeedMs = 0;
+float lastSpeedDist = -1;
+
+void loop() {
+  static Mode printedMode = M_OFF; static String printedMsg = "";
+  if (mode != printedMode || msg != printedMsg) { Serial.printf(">> MODE: %s   (%s)\n", MODE_NAME[mode], msg.c_str()); printedMode = mode; printedMsg = msg; }
+  server.handleClient();
+#if USE_PS4
+  ps4Update();
+#endif
+  uint32_t nowUs = micros();
+  if (nowUs - lastCtrlUs < 10000) return;            // 100 Hz control loop
+  float dt = (nowUs - lastCtrlUs) / 1e6f; if (dt > 0.05f) dt = 0.05f;
+  lastCtrlUs = nowUs;
+
+  imuUpdate(dt); inaUpdate(dt);
+  if (millis() - lastSonarMs >= 50) { lastSonarMs = millis(); sonarTrigger(); }
+  sonarUpdate();
+  if (millis() - lastSpeedMs >= 500) {
+    if (distMm > 0 && lastSpeedDist > 0) speedMms = 0.6f * speedMms + 0.4f * (lastSpeedDist - distMm) / ((millis() - lastSpeedMs) / 1000.0f);
+    lastSpeedDist = distMm; lastSpeedMs = millis();
+  }
+  trialCheck();
+  safetyCheck();
+
+  switch (mode) {
+    case M_OFF: case M_ESTOP: break;
+    case M_SIT: slewDegPerS = 60; sitPose(); break;
+    case M_STAND:
+      standPose();
+      if (fabsf(jointNow[1] - ALPHA_STANCE) < 1) slewDegPerS = MAX_DEG_PER_S;
+      break;
+    case M_WALK:
+      slewDegPerS = MAX_DEG_PER_S;
+      gaitStep(dt);
+      if (!trialOn && amp < 0.001f && fabsf(cmdV) < 0.05f && fabsf(cmdTurn) < 0.05f) mode = M_STAND;
+      break;
+    case M_CAL:
+      for (int i = 0; i < 9; i++) jointCmd[i] = calAngle[i];
+      break;
+    case M_FREEZE: break;                             // keep last targets
+  }
+  servoUpdate(dt);
+  if (trialOn && millis() - lastLogMs >= 1000 / LOG_HZ) { lastLogMs = millis(); logRow(); }
+  digitalWrite(PIN_LED, relayOn ? HIGH : ((millis() / 500) % 2));
+  if (millis() - lastPrintMs > 500) {
+    lastPrintMs = millis();
+    Serial.printf("%s pitch %.1f roll %.1f dist %.0f slip %.2f V %.2f I %.2f climb %d\n", MODE_NAME[mode], pitch, roll, distMm, slipAvg, busV, amps, climbMode);
+  }
+}
+
+
+==============================================================================
+03_Electronics_Control/firmware/GeckoBot/config.h
+==============================================================================
+
+// =====================================================================
+//  GeckoBot v2 - configuration.  Change numbers HERE, not in the code.
+//  Everything you can tune on the robot itself (trims, directions) is
+//  done from the phone page (Calibrate tab) and saved automatically.
+// =====================================================================
+#pragma once
+
+// ---------- Optional PS4 controller (needs the Bluepad32 board package) ----------
+// 0 = phone only (works with the normal ESP32 board package)  1 = PS4 + phone
+#define USE_PS4 0
+
+// ---------- WiFi access point the robot creates ----------
+#define WIFI_NAME "GeckoBot"
+#define WIFI_PASS ""                   // empty = open network (no password). Or 8+ characters.
+
+// ---------- Pins (ESP32 DevKit, ESP-WROOM-32) ----------
+// servo order everywhere: 0 FL shoulder, 1 FL elbow, 2 FR shoulder, 3 FR elbow,
+//                         4 RL shoulder, 5 RL elbow, 6 RR shoulder, 7 RR elbow, 8 tail
+static const int SERVO_PIN[9] = {13, 14, 16, 17, 18, 19, 23, 27, 32};
+#define PIN_SDA 21
+#define PIN_SCL 22
+#define PIN_TRIG 25
+#define PIN_ECHO 26
+#define USE_RELAY 0        // FINAL build: no relay. "Servos ON/OFF" = PWM attached/detached; battery switch = hard power cut.
+#define PIN_RELAY 4        // only if USE_RELAY 1: relay IN (low-level trigger), relay VCC -> ESP32 3V3: LOW = on, HIGH = off
+#define PIN_LED 2          // on-board blue LED
+
+// ---------- Tilt sensor ----------
+// Mount the MPU6050 flat, chip side up, with its printed X arrow pointing FORWARD.
+// If the slope reading lags or overshoots when you tilt the robot nose-up, change -1 to 1.
+#define IMU_GYRO_SIGN -1.0f
+
+// ---------- Servo pulse range ----------
+#define US_PER_DEG 11.11f  // 2000 us over 180 deg
+#define US_CENTER 1500     // pulse at 90 deg
+#define US_MIN 500
+#define US_MAX 2500
+
+// ---------- Leg geometry (mm) - must match the CAD ----------
+#define L1 58.0f           // shoulder axis -> elbow axis
+#define L2 34.0f           // elbow axis -> ankle pin (foot sits flat right under the pin)
+#define X_OFF 12.05f       // forearm / foot centre offset from the shoulder line
+
+// ---------- Joint limits (deg) ----------
+#define PSI_LIMIT 35.0f    // shoulder swing either way from straight out
+#define ALPHA_MIN -5.0f    // elbow: foot inward
+#define ALPHA_MAX 62.0f    // elbow: foot fully lifted / sitting
+#define TAIL_LIMIT 30.0f
+#define MAX_DEG_PER_S 300.0f   // speed cap - protects gears
+
+// ---------- Posture ----------
+#define ALPHA_STANCE 8.0f      // elbow angle while standing: small = less load on the SG90 elbows
+#define ALPHA_SIT 60.0f        // elbow angle when sitting on the belly
+#define ALPHA_LIFT 48.0f       // elbow angle at top of a step (~10 mm foot clearance)
+#define ALPHA_PEEL 6.0f        // end of stance: foot unloads and slides outward before lifting (release)
+#define ALPHA_TOUCH 3.0f       // land slightly outward, then pull inward (gecko preload)
+
+// ---------- Gait (flat ground -> steep slope) ----------
+#define STRIDE_FLAT 64.0f      // mm per cycle (shoulders swing about +-30 deg; CAD collision-checked to +-40)
+#define STRIDE_CLIMB 36.0f
+#define FREQ_FLAT 0.80f        // cycles per second
+#define FREQ_CLIMB 0.45f
+#define DUTY_TROT 0.55f
+#define DUTY_CRAWL 0.75f
+#define ATTACH_FRAC 0.13f      // first 13% of stance = attach + inward pull (Autumn et al. 2006)
+#define DETACH_FRAC 0.25f      // last 25% of stance = peel
+#define SLOPE_START 5.0f       // deg: traction adjustment starts
+#define SLOPE_FULL 25.0f       // deg: full climbing settings
+#define CLIMB_ON 8.0f          // climb mode switches on above this pitch
+#define CLIMB_OFF 5.0f         // ...and off below this
+#define POSTURE_SHIFT 6.0f     // mm: on slopes, front feet reach further forward, rear further back
+#define TURN_GAIN 0.6f
+#define TAIL_AMP 20.0f         // deg tail sway while walking (0 = off)
+
+// ---------- Feedback thresholds ----------
+#define SLIP_HIGH 0.25f        // slip above this for 2 cycles -> shorter stride
+#define SLIP_LOW 0.10f         // slip below this for 5 cycles -> restore
+#define STALL_AMPS 3.0f        // INA219 current meaning a jammed joint
+#define STALL_MS 300
+#define SUPPLY_MIN_V 6.6f      // 2 x 18650 pack (INA219 on the battery side): below this for 5 s -> sit down. (4xAA NiMH: use 4.4f)
+#define SUPPLY_SAG_MIN_V 5.6f  // while servos pull current the pack sags; only below this counts as empty
+#define SUPPLY_LOW_MS 5000     // must stay low this long (ignores short sags when servos pull hard)
+#define LINK_TIMEOUT_MS 700    // no command from phone/controller -> stop walking
+#define TRIAL_DIST_MM 500.0f   // a ramp trial ends after 0.5 m ...
+#define TRIAL_MAX_S 60.0f      // ... or 60 s
+
+// ---------- Logging ----------
+#define LOG_HZ 20
+#define LOG_ROWS 1800          // 90 s at 20 Hz
+
+
+==============================================================================
+03_Electronics_Control/firmware/GeckoBot/web_page.h
+==============================================================================
+
+// Phone control page served by the robot at http://192.168.4.1
+#pragma once
+const char PAGE[] PROGMEM = R"HTML(<!DOCTYPE html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<title>GeckoBot</title>
+<style>
+body{font-family:system-ui,Arial;margin:0;background:#10161a;color:#e8eef2}
+header{display:flex;justify-content:space-between;align-items:center;padding:8px 12px;background:#18232a}
+h1{font-size:18px;margin:0}.tabs button{background:#24343e;color:#cfe;border:0;padding:8px 10px;margin-left:4px;border-radius:6px}
+.tabs button.on{background:#3aa67a;color:#fff}section{display:none;padding:10px}section.on{display:block}
+.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}.card{background:#1c2a32;border-radius:8px;padding:6px 8px}
+.card b{display:block;font-size:20px}.card span{font-size:11px;color:#9ab}
+.row{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0}button.big{flex:1;min-width:30%;padding:14px 4px;font-size:15px;border:0;border-radius:8px;background:#2d4552;color:#fff}
+button.go{background:#2f8f62}button.stop{background:#c0392b;font-weight:bold}button.warn{background:#a0702a}
+#joy{width:100%;max-width:340px;aspect-ratio:1;background:#1c2a32;border-radius:50%;display:block;margin:8px auto;touch-action:none}
+#msg{background:#24343e;padding:8px;border-radius:6px;font-size:13px;margin:6px 0}
+select,input[type=range]{width:100%}label{font-size:13px;color:#9ab}
+table{width:100%;border-collapse:collapse;font-size:12px}td{padding:3px;border-bottom:1px solid #24343e}
+.small{font-size:11px;color:#9ab}a{color:#7fd}
+</style></head><body>
+<header><h1>GeckoBot</h1><div class="tabs"><button id="t0" class="on" onclick="tab(0)">Drive</button><button id="t1" onclick="tab(1)">Trials</button><button id="t2" onclick="tab(2)">Calibrate</button></div></header>
+<div style="padding:0 10px"><div id="msg">connecting...</div></div>
+<section id="s0" class="on">
+<div class="grid">
+<div class="card"><span>mode</span><b id="mode">-</b></div><div class="card"><span>slope (pitch)</span><b id="pitch">-</b></div><div class="card"><span>roll</span><b id="roll">-</b></div>
+<div class="card"><span>distance mm</span><b id="dist">-</b></div><div class="card"><span>speed mm/s</span><b id="speed">-</b></div><div class="card"><span>slip %</span><b id="slip">-</b></div>
+<div class="card"><span>battery volts</span><b id="V">-</b></div><div class="card"><span>battery amps</span><b id="I">-</b></div><div class="card"><span>energy J</span><b id="E">-</b></div>
+<div class="card"><span>gait</span><b id="gaitTxt">-</b></div><div class="card"><span>stride mm</span><b id="stride">-</b></div><div class="card"><span>climb mode</span><b id="climb">-</b></div>
+</div>
+<div class="row"><button class="big go" onclick="act('power')" id="pw">POWER</button><button class="big" onclick="act('stand')">STAND</button><button class="big" onclick="act('sit')">SIT</button></div>
+<div class="row"><button class="big warn" onclick="act('freeze')">FREEZE</button><button class="big stop" onclick="act('estop')">E-STOP</button></div>
+<canvas id="joy" width="300" height="300"></canvas>
+<p class="small" style="text-align:center">Drag up = forward, sideways = turn. Let go = stop.</p>
+<label>Speed <span id="spv">100%</span></label><input type="range" min="30" max="130" value="100" oninput="spv.innerText=this.value+'%';act('speed',this.value/100)">
+<div class="row"><button class="big" onclick="act('auto')" id="autoB">Auto traction</button><button class="big" onclick="act('tail')" id="tailB">Tail</button></div>
+<label>Gait</label><select id="gaitSel" onchange="act('gait',this.value)"><option value="-1">Automatic (slope decides)</option><option value="0">Trot (flat, fast)</option><option value="1">Crawl (3 feet down, steep)</option></select>
+</section>
+<section id="s1">
+<label>Pad on the feet (written into the data)</label><select id="padSel" onchange="act('pad',this.value)"><option value="0">P0 - hard plastic (no silicone)</option><option value="1">P1 - flat silicone</option><option value="2">P2 - gecko lamellae silicone</option><option value="3">P2-R - lamellae mounted backwards</option></select>
+<div class="row"><button class="big" onclick="act('peel')" id="peelB">Release move</button></div>
+<p class="small">A trial walks straight at a fixed speed until 0.5 m is covered (measured by the HC-SR04 against a board at the top of the ramp) or 60 s pass. Point the robot at the board first.</p>
+<div class="row"><button class="big go" onclick="act('trial')" id="trB">START TRIAL</button></div>
+<div id="sum" class="card small">no trial yet</div>
+<div class="row"><a class="big" href="/log.csv">Download this trial's 20 Hz log</a></div>
+<div class="row"><a class="big" href="/trials.csv">Download all trial summaries</a></div>
+<div class="row"><button class="big warn" onclick="if(confirm('Delete all trial summaries on the robot?'))act('clearlog')">Clear summaries</button></div>
+</section>
+<section id="s2">
+<p class="small">1) POWER on. 2) Press ENTER CALIBRATE. 3) For each joint press TEST: the leg must move the way the hint says - if not, press FLIP. 4) Move TRIM until the joint looks straight at 0. 5) SAVE.</p>
+<div class="row"><button class="big go" onclick="act('cal')">ENTER CALIBRATE</button><button class="big" onclick="fetch('/save')">SAVE</button><button class="big" onclick="act('zero')">ZERO TILT (on flat floor)</button></div>
+<p class="small"><b>Quick direction check</b> (feet in the air): press the button and watch ALL legs at once. Every foot must move the way the button says. Any leg doing the opposite: press FLIP on that joint below, try again, then SAVE.</p>
+<div class="row"><button class="big" onclick="allJ([0,2,4,6],25)">ALL FEET SWING TO HEAD</button><button class="big" onclick="allJ([1,3,5,7],30)">ALL FEET LIFT UP</button></div>
+<table id="calT"></table>
+</section>
+<script>
+const N=['FL shoulder','FL elbow','FR shoulder','FR elbow','RL shoulder','RL elbow','RR shoulder','RR elbow','Tail'];
+const HINT=['foot swings FORWARD','foot lifts OUTWARD','foot swings FORWARD','foot lifts OUTWARD','foot swings FORWARD','foot lifts OUTWARD','foot swings FORWARD','foot lifts OUTWARD','tail swings LEFT'];
+let st={},tabN=0;function tab(n){tabN=n;for(let i=0;i<3;i++){document.getElementById('s'+i).className=i==n?'on':'';document.getElementById('t'+i).className=i==n?'on':''}}
+function act(a,v){fetch('/act?a='+a+(v!==undefined?'&v='+v:''))}
+function cal(ch,k,v){return fetch('/cal?ch='+ch+'&'+k+'='+v)}
+async function allJ(chs,a){for(const c of chs)await cal(c,'ang',a);setTimeout(async()=>{for(const c of chs)await cal(c,'ang',0)},1500)}
+let ct='';for(let i=0;i<9;i++){ct+=`<tr><td><b>${N[i]}</b><br><span class=small>${HINT[i]}</span></td><td>angle<input type=range min=-40 max=60 value=0 oninput="cal(${i},'ang',this.value)"></td>
+<td>trim <span id=tv${i}>0</span><input type=range min=-30 max=30 step=0.5 value=0 id=tr${i} oninput="tv${i}.innerText=this.value;cal(${i},'trim',this.value)"></td>
+<td><button onclick="cal(${i},'ang',20);setTimeout(()=>cal(${i},'ang',0),900)">TEST</button><button onclick="cal(${i},'dir',-(st.dir?st.dir[${i}]:1))">FLIP</button></td></tr>`}
+calT.innerHTML=ct;let trimsLoaded=false;
+function poll(){fetch('/state').then(r=>r.json()).then(s=>{st=s;
+mode.innerText=s.mode;pitch.innerText=s.pitch+'°';roll.innerText=s.roll+'°';dist.innerText=s.dist;speed.innerText=s.speed;slip.innerText=s.slip;
+V.innerText=s.V;I.innerText=s.I;E.innerText=s.E;stride.innerText=s.stride;climb.innerText=s.climb?'ON':'off';
+gaitTxt.innerText=s.blend>0.5?'crawl':'trot';msg.innerText=s.msg;pw.innerText=s.power?'POWER OFF':'POWER ON';
+autoB.className='big'+(s.auto?' go':'');autoB.innerText='Auto traction '+(s.auto?'ON':'OFF');tailB.className='big'+(s.tail?' go':'');tailB.innerText='Tail '+(s.tail?'ON':'OFF');
+trB.innerText=s.trial?'STOP TRIAL ('+s.rows+' rows)':'START TRIAL #'+(s.trialNo+1);trB.className='big '+(s.trial?'stop':'go');
+if(s.summary)sum.innerText='trial,pad,peel,auto,tail,gait,pitch,time_s,dist_mm,speed,slip,E_J,E_per_m,maxA,stalls,ok,reason\n'+s.summary;
+padSel.value=['P0','P1','P2','P2R'].indexOf(s.pad);peelB.className='big'+(s.peel?' go':'');peelB.innerText='Release move '+(s.peel?'ON':'OFF');
+if(!trimsLoaded&&s.trim){for(let i=0;i<9;i++){document.getElementById('tr'+i).value=s.trim[i];document.getElementById('tv'+i).innerText=s.trim[i]}trimsLoaded=true}
+}).catch(e=>{msg.innerText='no connection - join WiFi GeckoBot'})}
+setInterval(poll,300);
+const cv=joy,cx=cv.getContext('2d');let jx=0,jy=0,down=false;
+function draw(){cx.clearRect(0,0,300,300);cx.strokeStyle='#3aa67a';cx.lineWidth=2;cx.beginPath();cx.arc(150,150,140,0,7);cx.stroke();cx.fillStyle='#3aa67a';cx.beginPath();cx.arc(150+jx*120,150-jy*120,30,0,7);cx.fill()}
+function pos(e){const r=cv.getBoundingClientRect();let x=((e.clientX-r.left)/r.width*300-150)/120,y=-((e.clientY-r.top)/r.height*300-150)/120;const m=Math.hypot(x,y);if(m>1){x/=m;y/=m}jx=x;jy=y;draw()}
+cv.onpointerdown=e=>{down=true;cv.setPointerCapture(e.pointerId);pos(e)};cv.onpointermove=e=>{if(down)pos(e)};let rel=0;cv.onpointerup=cv.onpointercancel=e=>{down=false;rel=Date.now();jx=jy=0;draw();send()};
+function send(){fetch('/cmd?v='+jy.toFixed(2)+'&t='+jx.toFixed(2))}
+setInterval(()=>{if(down)send()},120);setInterval(()=>{if(!down&&Date.now()-rel<1500)send()},300);draw();
+</script></body></html>)HTML";
+
+
+==============================================================================
+03_Electronics_Control/tests/Test01_Hello/Test01_Hello.ino
+==============================================================================
+
+// Test 01 - proves the ESP32 is alive and uploading works.
+// Open Tools > Serial Monitor at 115200 baud. The blue LED blinks once per second.
+void setup() { Serial.begin(115200); pinMode(2, OUTPUT); }
+void loop() {
+  digitalWrite(2, HIGH); delay(500); digitalWrite(2, LOW); delay(500);
+  Serial.println("GeckoBot ESP32 alive");
+}
+
+
+==============================================================================
+03_Electronics_Control/tests/Test02_Relay/Test02_Relay.ino
+==============================================================================
+
+// Test 02 - relay module on GPIO4. Relay VCC -> ESP32 3V3 (not VIN!), GND -> GND, IN -> D4.
+// It should CLICK on and off every 2 s and the GREEN LED should follow. No servo power connected yet.
+#define PIN_RELAY 4
+void setup() { Serial.begin(115200); pinMode(PIN_RELAY, OUTPUT); digitalWrite(PIN_RELAY, HIGH); }
+void loop() {
+  digitalWrite(PIN_RELAY, LOW);  Serial.println("relay ON  (servo power would be connected)"); delay(2000);
+  digitalWrite(PIN_RELAY, HIGH); Serial.println("relay OFF (servo power cut)"); delay(2000);
+}
+
+
+==============================================================================
+03_Electronics_Control/tests/Test02b_Relay_Check/Test02b_Relay_Check.ino
+==============================================================================
+
+// Test 02b - finds out how YOUR relay board wants to be driven.
+// It repeats 3 steps, 4 seconds each. For each step, write down: relay LED ON or OFF?
+#define PIN_RELAY 4
+void setup() { Serial.begin(115200); }
+void loop() {
+  pinMode(PIN_RELAY, OUTPUT); digitalWrite(PIN_RELAY, LOW);  Serial.println("STEP A: pin LOW   -> LED on or off?"); delay(4000);
+  pinMode(PIN_RELAY, OUTPUT); digitalWrite(PIN_RELAY, HIGH); Serial.println("STEP B: pin HIGH  -> LED on or off?"); delay(4000);
+  pinMode(PIN_RELAY, INPUT);                                 Serial.println("STEP C: pin FREE  -> LED on or off?"); delay(4000);
+}
+
+
+==============================================================================
+03_Electronics_Control/tests/Test03_I2C_Scan/Test03_I2C_Scan.ino
+==============================================================================
+
+// Test 03 - lists every I2C device on SDA=21, SCL=22.
+// Expected: 0x40 = INA219 current sensor, 0x68 = MPU6050 tilt sensor.
+#include <Wire.h>
+void setup() { Serial.begin(115200); Wire.begin(21, 22); }
+void loop() {
+  int found = 0;
+  for (int a = 1; a < 127; a++) {
+    Wire.beginTransmission(a);
+    if (Wire.endTransmission() == 0) {
+      Serial.printf("found 0x%02X %s\n", a, a == 0x40 ? "(INA219)" : a == 0x68 ? "(MPU6050)" : a == 0x69 ? "(MPU6050 with AD0 high - connect AD0 to GND)" : "");
+      found++;
+    }
+  }
+  Serial.printf("%d device(s)\n\n", found);
+  delay(2000);
+}
+
+
+==============================================================================
+03_Electronics_Control/tests/Test03b_Sensors_Live/Test03b_Sensors_Live.ino
+==============================================================================
+
+// Test 03b - ALL SENSORS LIVE: scan + tilt (MPU6050) + volts/amps (INA219) + distance (HC-SR04)
+// Wiring: MPU6050 + INA219 share VCC->3V3, GND->GND, SDA->D21, SCL->D22.
+//         HC-SR04 (optional): VCC->3V3, Gnd->GND, Trig->D25, Echo->D26.
+// Serial Monitor at 115200. Keep the board STILL for the first 2 seconds (gyro zeroing).
+#include <Wire.h>
+#define MPU 0x68
+#define INA 0x40
+#define TRIG 25
+#define ECHO 26
+
+bool mpuOk = false, inaOk = false;
+float gyroBias = 0, gyroOnly = 0, pitchFused = 0;
+uint32_t tLast = 0, tPrint = 0;
+
+void scanBus() {
+  int n = 0;
+  for (uint8_t a = 1; a < 127; a++) {
+    Wire.beginTransmission(a);
+    if (Wire.endTransmission() == 0) {
+      Serial.printf("found 0x%02X%s\n", a, a == 0x40 ? " (INA219)" : a == 0x68 ? " (MPU6050)" : a == 0x69 ? " (MPU6050, AD0 is high)" : "");
+      n++;
+    }
+  }
+  Serial.printf("%d device(s)\n\n", n);
+}
+
+bool writeReg8(uint8_t dev, uint8_t reg, uint8_t val) {
+  Wire.beginTransmission(dev); Wire.write(reg); Wire.write(val); return Wire.endTransmission() == 0;
+}
+bool writeReg16(uint8_t dev, uint8_t reg, uint16_t val) {
+  Wire.beginTransmission(dev); Wire.write(reg); Wire.write((uint8_t)(val >> 8)); Wire.write((uint8_t)(val & 0xFF));
+  return Wire.endTransmission() == 0;
+}
+uint16_t readReg16(uint8_t dev, uint8_t reg) {
+  Wire.beginTransmission(dev); Wire.write(reg);
+  if (Wire.endTransmission(false) != 0) return 0;
+  if (Wire.requestFrom(dev, (uint8_t)2) != 2) return 0;
+  uint16_t hi = Wire.read();
+  uint16_t lo = Wire.read();
+  return (hi << 8) | lo;
+}
+bool readMPU(int16_t &ax, int16_t &ay, int16_t &az, int16_t &gy) {
+  Wire.beginTransmission(MPU); Wire.write(0x3B);
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom((uint8_t)MPU, (uint8_t)14) != 14) return false;
+  uint8_t b[14];
+  for (int i = 0; i < 14; i++) b[i] = Wire.read();
+  ax = (int16_t)((b[0] << 8) | b[1]);
+  ay = (int16_t)((b[2] << 8) | b[3]);
+  az = (int16_t)((b[4] << 8) | b[5]);
+  gy = (int16_t)((b[10] << 8) | b[11]);
+  return true;
+}
+float accelPitch(int16_t ax, int16_t ay, int16_t az) { return atan2f((float)ax, sqrtf((float)ay * ay + (float)az * az)) * 57.2958f; }
+
+void setup() {
+  Serial.begin(115200);
+  delay(500);
+  Wire.begin(21, 22);
+  Serial.println("\n=== GeckoBot sensor test ===");
+  scanBus();
+  mpuOk = writeReg8(MPU, 0x6B, 0x00);                 // wake the MPU6050
+  inaOk = writeReg16(INA, 0x00, 0x399F);              // INA219: 32 V range, +-320 mV shunt
+  Serial.println(mpuOk ? "MPU6050 OK" : "MPU6050 NOT found - check its 4 wires");
+  Serial.println(inaOk ? "INA219  OK" : "INA219  NOT found - check its 4 wires");
+  pinMode(TRIG, OUTPUT); digitalWrite(TRIG, LOW); pinMode(ECHO, INPUT);
+  if (mpuOk) {
+    Serial.println("Keep still: zeroing the gyro...");
+    delay(300);
+    float s = 0; int16_t ax, ay, az, gy; int n = 0;
+    for (int i = 0; i < 200; i++) { if (readMPU(ax, ay, az, gy)) { s += gy; n++; } delay(4); }
+    gyroBias = n ? s / n : 0;
+    if (readMPU(ax, ay, az, gy)) { pitchFused = gyroOnly = accelPitch(ax, ay, az); }
+    Serial.println("done.\n");
+  }
+  tLast = micros();
+}
+
+void loop() {
+  // ---- fast loop (100 Hz): tilt filter, same maths as the robot program
+  uint32_t now = micros(); float dt = (now - tLast) * 1e-6f; tLast = now;
+  float accP = 0, roll = 0;
+  if (mpuOk) {
+    int16_t ax, ay, az, gy;
+    if (readMPU(ax, ay, az, gy)) {
+      accP = accelPitch(ax, ay, az);
+      roll = atan2f((float)ay, (float)az) * 57.2958f;
+      float rate = -1.0f * (gy - gyroBias) / 131.0f;   // deg/s, same sign as IMU_GYRO_SIGN -1 in config.h
+      gyroOnly += rate * dt;
+      pitchFused = 0.98f * (pitchFused + rate * dt) + 0.02f * accP;
+    }
+  }
+  // ---- print 10 times a second
+  if (millis() - tPrint >= 100) {
+    tPrint = millis();
+    float volts = 0, mA = 0;
+    if (inaOk) {
+      uint16_t busRaw = readReg16(INA, 0x02);
+      int16_t shuntRaw = (int16_t)readReg16(INA, 0x01);
+      volts = (busRaw >> 3) * 0.004f;                  // 4 mV per bit
+      mA = shuntRaw * 0.1f;                            // 10 uV per bit across 0.1 ohm
+    }
+    digitalWrite(TRIG, HIGH); delayMicroseconds(10); digitalWrite(TRIG, LOW);
+    unsigned long us = pulseIn(ECHO, HIGH, 25000UL);
+    Serial.printf("TILT pitch %6.1f (accel %6.1f | gyro-only %6.1f)  roll %6.1f  ||  BATTERY %5.2f V  %7.1f mA  %6.0f mW  ||  DIST ",
+                  pitchFused, accP, gyroOnly, roll, volts, mA, volts * mA);
+    if (us) Serial.printf("%4.0f mm\n", us * 0.1715f); else Serial.println("  -- ");
+  }
+  delay(10);
+}
+
+
+==============================================================================
+03_Electronics_Control/tests/Test04_MPU6050/Test04_MPU6050.ino
+==============================================================================
+
+// Test 04 - MPU6050 slope check. Mount it flat, chip up, X arrow pointing FORWARD.
+// Tilt the robot nose-UP: "accel pitch" must go POSITIVE.
+// "gyro pitch" is the gyro on its own; it must move the SAME way as accel pitch.
+// If it moves the opposite way, set IMU_GYRO_SIGN to 1.0f in config.h of the main sketch.
+#include <Wire.h>
+#define MPU 0x68
+float gyroPitch = 0, bias = 0;
+bool rd(int16_t *ax, int16_t *ay, int16_t *az, int16_t *gy) {
+  Wire.beginTransmission(MPU); Wire.write(0x3B); if (Wire.endTransmission(false)) return false;
+  if (Wire.requestFrom(MPU, 14) != 14) return false;
+  uint8_t b[14]; for (int i = 0; i < 14; i++) b[i] = Wire.read();
+  *ax = (b[0] << 8) | b[1]; *ay = (b[2] << 8) | b[3]; *az = (b[4] << 8) | b[5]; *gy = (b[10] << 8) | b[11]; return true;
+}
+void setup() {
+  Serial.begin(115200); Wire.begin(21, 22);
+  Wire.beginTransmission(MPU); Wire.write(0x6B); Wire.write(0); Serial.println(Wire.endTransmission() == 0 ? "MPU6050 found" : "MPU6050 NOT found - check wires");
+  int16_t ax, ay, az, gy; float s = 0;
+  for (int i = 0; i < 200; i++) { rd(&ax, &ay, &az, &gy); s += gy; delay(3); }
+  bias = s / 200;
+  rd(&ax, &ay, &az, &gy); gyroPitch = atan2f(ax, sqrtf((float)ay * ay + (float)az * az)) * 57.3f;
+}
+void loop() {
+  int16_t ax, ay, az, gy;
+  if (!rd(&ax, &ay, &az, &gy)) { Serial.println("read failed"); delay(500); return; }
+  float accP = atan2f(ax, sqrtf((float)ay * ay + (float)az * az)) * 57.3f;
+  float accR = atan2f(ay, az) * 57.3f;
+  gyroPitch += -1.0f * (gy - bias) / 131.0f * 0.02f;     // same sign as IMU_GYRO_SIGN -1
+  Serial.printf("accel pitch %6.1f   gyro pitch %6.1f   roll %6.1f\n", accP, gyroPitch, accR);
+  delay(20);
+}
+
+
+==============================================================================
+03_Electronics_Control/tests/Test05_INA219/Test05_INA219.ino
+==============================================================================
+
+// Test 05 - INA219 current sensor = your voltmeter and ammeter (you have no multimeter).
+// "bus volts" = the servo supply voltage after the sensor. Use this to CHECK the bench supply
+// shows ~6.0 V (or the AA pack ~4.8-5.6 V) BEFORE plugging any servo in.
+#include <Wire.h>
+#define INA 0x40
+int16_t rd(uint8_t r) { Wire.beginTransmission(INA); Wire.write(r); Wire.endTransmission(false); Wire.requestFrom(INA, 2); return (Wire.read() << 8) | Wire.read(); }
+void setup() {
+  Serial.begin(115200); Wire.begin(21, 22);
+  Wire.beginTransmission(INA); Wire.write(0x00); Wire.write(0x39); Wire.write(0x9F);
+  Serial.println(Wire.endTransmission() == 0 ? "INA219 found" : "INA219 NOT found - check wires");
+}
+void loop() {
+  float amps = rd(0x01) * 1e-4f;
+  float volts = ((uint16_t)rd(0x02) >> 3) * 0.004f;
+  Serial.printf("bus volts %5.2f V   current %6.3f A   power %5.2f W\n", volts, amps, volts * amps);
+  delay(300);
+}
+
+
+==============================================================================
+03_Electronics_Control/tests/Test06_HCSR04/Test06_HCSR04.ino
+==============================================================================
+
+// Test 06 - HC-SR04 distance. TRIG = GPIO25, ECHO = GPIO26.
+// FIRST try with the sensor VCC on the ESP32 3V3 pin (no resistors needed).
+// Hold a book in front of it: the distance should change smoothly.
+// If you only get "no echo", move VCC to the 5V line AND put the 3-resistor divider on ECHO (see guide).
+#define TRIG 25
+#define ECHO 26
+void setup() { Serial.begin(115200); pinMode(TRIG, OUTPUT); pinMode(ECHO, INPUT); }
+void loop() {
+  digitalWrite(TRIG, LOW); delayMicroseconds(3); digitalWrite(TRIG, HIGH); delayMicroseconds(10); digitalWrite(TRIG, LOW);
+  unsigned long us = pulseIn(ECHO, HIGH, 30000);
+  if (us == 0) Serial.println("no echo");
+  else Serial.printf("distance %.0f mm\n", us * 0.1715f);
+  delay(100);
+}
+
+
+==============================================================================
+03_Electronics_Control/tests/Test07_Servo_Center/Test07_Servo_Center.ino
+==============================================================================
+
+// Test 07 - turns the relay ON and holds ALL 9 servos at their centre (90 deg / 1500 us).
+// Do this BEFORE fitting horns: shoulder horns go on so the arm points straight out sideways,
+// elbow horns so the forearm hangs straight down, tail horn so the tail points straight back.
+// Type a servo number 0-8 in the Serial Monitor and press Enter: that servo slowly sweeps
+// +-30 deg once so you can see which one it is. Servo power: 18650 pack -> MP1584 (5.5 V) -> servo + / GND, GND joined to ESP32 GND.
+// Order: 0 FL shoulder,1 FL elbow,2 FR shoulder,3 FR elbow,4 RL shoulder,5 RL elbow,6 RR shoulder,7 RR elbow,8 tail
+#include <ESP32Servo.h>
+const int PINS[9] = {13, 14, 16, 17, 18, 19, 23, 27, 32};
+Servo s[9];
+void setup() {
+  Serial.begin(115200);
+  ESP32PWM::allocateTimer(0); ESP32PWM::allocateTimer(1); ESP32PWM::allocateTimer(2); ESP32PWM::allocateTimer(3);
+  for (int i = 0; i < 9; i++) { s[i].setPeriodHertz(50); s[i].attach(PINS[i], 500, 2500); s[i].writeMicroseconds(1500); }
+  delay(100);
+  pinMode(4, OUTPUT); digitalWrite(4, LOW);       // relay ON
+  Serial.println("All servos at centre. Type 0-8 to sweep one.");
+}
+void loop() {
+  if (Serial.available()) {
+    String line = Serial.readStringUntil('\n'); line.trim();        // works with any line-ending setting
+    if (line.length() == 0 || !isDigit(line[0])) return;
+    int n = line.toInt();
+    if (n >= 0 && n <= 8) {
+      Serial.printf("sweeping servo %d (pin %d)\n", n, PINS[n]);
+      for (int a = 0; a <= 30; a++) { s[n].writeMicroseconds(1500 + a * 11); delay(25); }
+      for (int a = 30; a >= -30; a--) { s[n].writeMicroseconds(1500 + a * 11); delay(25); }
+      for (int a = -30; a <= 0; a++) { s[n].writeMicroseconds(1500 + a * 11); delay(25); }
+      Serial.println("back at centre");
+    }
+  }
+}
+
+
+==============================================================================
+03_Electronics_Control/tests/Test08_Servo_Order/Test08_Servo_Order.ino
+==============================================================================
+
+// Test 08 - servo order check: wiggles each servo in turn and prints its name.
+// Needs: ESP32Servo library. Servo power from the XL4015 (6.0 V). Serial Monitor 115200.
+// Type a number 0-8 + Enter to wiggle just that servo, or 'a' to run through all of them.
+#include <ESP32Servo.h>
+const int PIN[9] = {13, 14, 16, 17, 18, 19, 23, 27, 32};
+const char *NAME[9] = {"FL shoulder (D13)", "FL elbow (D14)", "FR shoulder (RX2)", "FR elbow (TX2)",
+                       "RL shoulder (D18)", "RL elbow (D19)", "RR shoulder (D23)", "RR elbow (D27)", "TAIL (D32)"};
+Servo s[9];
+
+void wiggle(int i) {
+  Serial.printf(">> servo %d = %s\n", i, NAME[i]);
+  s[i].attach(PIN[i], 500, 2500);
+  for (int k = 0; k < 2; k++) { s[i].writeMicroseconds(1300); delay(400); s[i].writeMicroseconds(1700); delay(400); }
+  s[i].writeMicroseconds(1500); delay(400);
+  s[i].detach();
+}
+
+void setup() {
+  Serial.begin(115200); delay(500);
+  for (int i = 0; i < 9; i++) s[i].setPeriodHertz(50);
+  Serial.println("Test08: type 0-8 or a");
+}
+
+void loop() {
+  if (!Serial.available()) return;
+  String t = Serial.readStringUntil('\n'); t.trim();
+  if (t == "a") { for (int i = 0; i < 9; i++) { wiggle(i); delay(600); } }
+  else if (t.length()) { int i = t.toInt(); if (i >= 0 && i < 9) wiggle(i); }
+}
+
+
+==============================================================================
+03_Electronics_Control/tests/Test09_Reset_Calibration_Centre/Test09_Reset_Calibration_Centre.ino
+==============================================================================
+
+// Test 09 - RESET + EXACT CENTRE
+// 1) wipes the saved calibration (all TRIMs -> 0, all FLIPs -> default; tilt zero kept)
+// 2) puts ALL 9 servos at exactly 1500 us = the SAME zero the robot program uses (angle 0, trim 0)
+//    Every servo comes to centre FROM THE SAME SIDE, so gear slack can't make one stop early.
+// Serial Monitor (115200): type 0-8 = sweep that servo and return to centre;  c = re-centre all.
+#include <ESP32Servo.h>
+#include <Preferences.h>
+const int PINS[9] = {13, 14, 16, 17, 18, 19, 23, 27, 32};
+const char *NAMES[9] = {"FL-S", "FL-E", "FR-S", "FR-E", "RL-S", "RL-E", "RR-S", "RR-E", "TAIL"};
+const int CENTRE_US = 1500;        // identical to US_CENTER in the robot program
+const int US_PER_DEG = 11;         // ~11.1 us per degree, same as the robot program
+Servo s[9];
+Preferences prefs;
+
+void moveSlow(int i, int fromUs, int toUs) {          // smooth move, 1 degree per 15 ms
+  int step = toUs > fromUs ? US_PER_DEG : -US_PER_DEG;
+  for (int us = fromUs; (step > 0 ? us < toUs : us > toUs); us += step) { s[i].writeMicroseconds(us); delay(15); }
+  s[i].writeMicroseconds(toUs);
+}
+void centreFromSameSide(int i) {                       // always arrive at centre coming from -15 deg
+  int below = CENTRE_US - 15 * US_PER_DEG;
+  s[i].writeMicroseconds(below); delay(400);
+  moveSlow(i, below, CENTRE_US); delay(300);
+}
+void setup() {
+  Serial.begin(115200);
+  delay(300);
+  prefs.begin("gecko", false); prefs.remove("trim"); prefs.remove("dir"); prefs.end();
+  Serial.println("\nSaved calibration WIPED (trims = 0, flips = default). Tilt zero kept.");
+  pinMode(4, OUTPUT); digitalWrite(4, LOW);            // relay ON (harmless if bypassed)
+  ESP32PWM::allocateTimer(0); ESP32PWM::allocateTimer(1); ESP32PWM::allocateTimer(2); ESP32PWM::allocateTimer(3);
+  for (int i = 0; i < 9; i++) {                        // one servo at a time = no big current spike
+    s[i].setPeriodHertz(50); s[i].attach(PINS[i], 500, 2500);
+    centreFromSameSide(i);
+    Serial.printf("%s at centre (1500 us)\n", NAMES[i]);
+  }
+  Serial.println("ALL 9 servos at exactly 1500 us. Fit arms straight now.  0-8 = sweep one, c = re-centre all.");
+}
+void loop() {
+  if (!Serial.available()) return;
+  String line = Serial.readStringUntil('\n'); line.trim();
+  if (line.length() == 0) return;
+  if (line[0] == 'c' || line[0] == 'C') {
+    for (int i = 0; i < 9; i++) centreFromSameSide(i);
+    Serial.println("all re-centred (1500 us, from the same side)");
+    return;
+  }
+  if (!isDigit(line[0])) return;
+  int n = line.toInt();
+  if (n < 0 || n > 8) return;
+  Serial.printf("sweeping %s +-30 deg\n", NAMES[n]);
+  moveSlow(n, CENTRE_US, CENTRE_US + 30 * US_PER_DEG);
+  moveSlow(n, CENTRE_US + 30 * US_PER_DEG, CENTRE_US - 30 * US_PER_DEG);
+  centreFromSameSide(n);
+  Serial.printf("%s back at centre\n", NAMES[n]);
+}
+
+
+==============================================================================
+03_Electronics_Control/tests/Test10_Voltmeter_D33/Test10_Voltmeter_D33.ino
+==============================================================================
+
+// Test 10 - simple voltmeter on D33 (checks the XL4015 / L7805 output without a multimeter)
+// Divider: 3 equal resistors in series from the voltage to test down to GND.
+//          D33 connects to the joint between the BOTTOM resistor and the one above it -> D33 sees 1/3 of the voltage.
+//          ESP32 GND must be connected to the GND of the thing you measure.
+// Max safe input: about 9 V (D33 must stay below 3.3 V).
+// Serial Monitor 115200.
+const int PIN_V = 33;
+const float RATIO = 3.0f;      // 3 equal resistors
+const float CAL = 1.00f;       // if a multimeter disagrees, CAL = meter / this reading
+
+void setup() {
+  Serial.begin(115200);
+  analogReadResolution(12);
+  analogSetPinAttenuation(PIN_V, ADC_11db);
+  Serial.println("Test10 voltmeter on D33 (x3 divider)");
+}
+
+void loop() {
+  uint32_t mv = 0;
+  for (int i = 0; i < 32; i++) mv += analogReadMilliVolts(PIN_V);   // uses the factory ADC calibration
+  float v = (mv / 32.0f) / 1000.0f * RATIO * CAL;
+  Serial.printf("pin %.3f V  ->  measured %.2f V%s\n", v / RATIO, v, v < 0.7f ? "   (about 0 V: nothing connected / no power)" : "");
+  delay(500);
+}

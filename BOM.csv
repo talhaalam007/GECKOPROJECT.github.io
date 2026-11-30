@@ -1,0 +1,20 @@
+item,qty,used_for,approx_unit_AED,total_AED,source,notes
+ESP32 DOIT DevKit V1 (30-pin USB-C),1,controller,35,35,owned,
+MG995 servo,4,shoulders (yaw),25,100,owned,
+SG90 servo,5,4 elbows + tail,10,50,owned,1 spare; 1 faulty not used
+18650 Li-ion cell 2200 mAh,2,2S pack 7.4 V,25,50,owned,charger owned
+2x18650 holder with switch,1,pack + hard power switch,10,10,owned,
+XL4015 5A buck converter,1,servo supply 6.0 V,23,23,Amazon.ae,Final proposed module; rail voltage/current must match the actual servos.
+INA219 current/voltage sensor,1,battery V/I/energy,20,20,owned,
+MPU6050 (red),1,tilt (IMU),15,15,owned,
+HC-SR04,1,distance/slip,10,10,owned,
+L7805CV regulator,1,5 V for ESP32,2,2,owned,
+USB-C cable (cut),1,L7805 -> ESP32,5,5,owned,Identify VBUS and GND by measurement; do not infer polarity from wire colour.
+Wire / heat-shrink / jumpers,1,power and signal wiring,15,15,owned,
+Screws (self-tapping M2/M2.5),1 set,servo and part mounting,5,5,owned,
+1.75 mm PLA filament (pins),-,hinge/ankle pins,0,0,owned,
+PLA filament,450 g,all printed parts,0.08,36,owned,
+Silicone sealant / casting silicone,1,foot pads,20,20,owned,
+Vaseline,1,mould release,5,5,owned,
+Breadboard(s),as fitted,logic and sensor prototyping,,,owned,Not itemised in the supplied AED 401 subtotal. Servo current uses dedicated wiring.
+TOTAL,,,,401,,estimate - replace with receipts
